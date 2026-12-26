@@ -15,16 +15,26 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: |
+
+      - name: Install dependencies and FluidSynth
+        run: |
           sudo apt-get update
-          sudo apt-get install -y python3-tk
+          sudo apt-get install -y python3-tk fluidsynth
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
-      - run: pyinstaller --noconfirm --onedir --windowed --name "MidiMetaEditor" main.py
-      - run: cd dist && zip -r ../MidiMetaEditor-Linux-x64.zip .
+
+      - name: Build application
+        run: pyinstaller --noconfirm --onedir --windowed --name "MidiMetaEditor" main.py
+
+      - name: Package into ZIP
+        run: |
+          cp /usr/bin/fluidsynth dist/MidiMetaEditor/
+          cd dist && zip -r ../MidiMetaEditor-Linux-x64.zip .
+
       - uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/')
         with:
