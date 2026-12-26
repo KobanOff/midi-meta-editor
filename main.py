@@ -8,6 +8,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 import mido
+from charset_normalizer import from_bytes
 
 try:
     from shazamio import Shazam
@@ -31,11 +32,36 @@ TRANSLIT_MAP = {
 def to_translit(text: str) -> str:
     return ''.join(TRANSLIT_MAP.get(ch, ch) for ch in text)
 
+def smart_decode(mido_str: str) -> str:
+    if not mido_str:
+        return ""
+    try:
+        raw = mido_str.encode('latin1')
+    except UnicodeEncodeError:
+        return mido_str
+
+    try:
+        return raw.decode('utf-8')
+    except UnicodeDecodeError:
+        pass
+
+    best = from_bytes(raw).best()
+    if best is not None:
+        return str(best)
+
+    return mido_str
+
 def fix_cp1251(text: str) -> str:
     try:
         return text.encode('latin1').decode('cp1251')
     except Exception:
         return text
+
+def encode_for_mido(text: str, encoding: str = 'utf-8') -> str:
+    try:
+        return text.encode(encoding, errors='replace').decode('latin1')
+    except Exception:
+        return text.encode('utf-8').decode('latin1')
 
 def analyze_midi(filepath: str) -> tuple[str, str]:
     try:
@@ -47,7 +73,7 @@ def analyze_midi(filepath: str) -> tuple[str, str]:
         for track in mid.tracks:
             for msg in track:
                 if msg.type == 'track_name' and not track_title and msg.name.strip():
-                    track_title = msg.name
+                    track_title = smart_decode(msg.name)
                 elif msg.type == 'sysex':
                     data = msg.data
                     if len(data) >= 4 and data[0] == 0x7E and data[2] == 0x09 and data[3] == 0x01:
@@ -64,7 +90,7 @@ def analyze_midi(filepath: str) -> tuple[str, str]:
     except Exception as e:
         return f"[Ошибка: {e}]", "Unknown"
 
-def set_midi_track_name(filepath: str, new_name: str, all_tracks: bool = False, backup: bool = True):
+def set_midi_track_name(filepath: str, new_name: str, all_tracks: bool = False, backup: bool = True, encoding: str = 'utf-8'):
     if backup:
         bak_path = filepath + ".bak"
         if not os.path.exists(bak_path):
@@ -74,16 +100,17 @@ def set_midi_track_name(filepath: str, new_name: str, all_tracks: bool = False, 
     if not mid.tracks:
         return
 
+    encoded_name = encode_for_mido(new_name, encoding)
     target_tracks = mid.tracks if all_tracks else [mid.tracks[0]]
     for track in target_tracks:
         found = False
         for msg in track:
             if msg.type == 'track_name':
-                msg.name = new_name
+                msg.name = encoded_name
                 found = True
                 break
         if not found:
-            track.insert(0, mido.MetaMessage('track_name', name=new_name, time=0))
+            track.insert(0, mido.MetaMessage('track_name', name=encoded_name, time=0))
 
     mid.save(filepath)
 
@@ -180,7 +207,7 @@ class MidiMetaEditorApp:
 
         ttk.Button(actions_frame, text="📄 Взять из имени файла", command=self.action_from_filename).pack(side=tk.LEFT, padx=4)
         ttk.Button(actions_frame, text="Empty → Имя файла", command=self.action_fill_empty).pack(side=tk.LEFT, padx=4)
-        ttk.Button(actions_frame, text="🔤 Починить кракозябры (CP1251)", command=self.action_fix_encoding).pack(side=tk.LEFT, padx=4)
+        ttk.Button(actions_frame, text="🔤 Принудительно CP1251", command=self.action_fix_encoding).pack(side=tk.LEFT, padx=4)
         ttk.Button(actions_frame, text="🌐 В транслит", command=self.action_translit).pack(side=tk.LEFT, padx=4)
         ttk.Button(actions_frame, text="🎵 Определить по звуку (Shazam)", command=self.action_recognize_audio).pack(side=tk.LEFT, padx=4)
 
@@ -297,7 +324,7 @@ class MidiMetaEditorApp:
             raw_new = self.raw_titles[item_id]["new"]
             fixed = fix_cp1251(raw_new)
             if fixed != raw_new:
-                self._update_row_new_title(item_id, fixed, "Кодировка исправлена")
+                self._update_row_new_title(item_id, fixed, "Кодировка CP1251")
 
     def action_translit(self):
         for item_id in self._target_items():
@@ -387,7 +414,8 @@ class MidiMetaEditorApp:
                         self.files_data[item_id],
                         new_raw,
                         all_tracks=self.all_tracks_var.get(),
-                        backup=self.backup_var.get()
+                        backup=self.backup_var.get(),
+                        encoding='utf-8'
                     )
                     self.raw_titles[item_id]["current"] = new_raw
                     vals[2] = self._display_text(new_raw)
