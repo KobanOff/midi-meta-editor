@@ -40,21 +40,26 @@ jobs:
         run: pyinstaller --noconfirm --onedir --windowed --name "MidiMetaEditor" main.py
 
       - name: Bundle FluidSynth from official GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          $release = Invoke-RestMethod -Uri "https://github.com"
-          $asset = $release.assets | Where-Object { $_.name -like "${{ matrix.fs_pattern }}" } | Select-Object -First 1
-          if ($asset) {
-            Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "fluidsynth.zip"
-            Expand-Archive -Path "fluidsynth.zip" -DestinationPath "fs_temp" -Force
-            Copy-Item -Path "fs_temp/bin/*" -Destination "dist/MidiMetaEditor/" -Force
-          }
+          gh release download --repo FluidSynth/fluidsynth --pattern "${{ matrix.fs_pattern }}" --output "fluidsynth.zip"
+          Expand-Archive -Path "fluidsynth.zip" -DestinationPath "fs_temp" -Force
+          Copy-Item -Path "fs_temp/bin/*" -Destination "dist/MidiMetaEditor/" -Force
 
       - name: Package into ZIP
         shell: pwsh
         run: Compress-Archive -Path dist/MidiMetaEditor/* -DestinationPath ${{ matrix.archive_name }}
 
-      - uses: softprops/action-gh-release@v2
+      - name: Upload Artifact for testing
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.archive_name }}
+          path: ${{ matrix.archive_name }}
+
+      - name: Upload Release Asset
+        uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/')
         with:
           files: ${{ matrix.archive_name }}
