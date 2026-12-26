@@ -1,23 +1,11 @@
-import asyncio
 import os
+import re
 import shutil
-import subprocess
-import sys
-import tempfile
-import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 import mido
 from charset_normalizer import from_bytes
-
-try:
-    from shazamio import Shazam
-    SHAZAM_AVAILABLE = True
-    SHAZAM_IMPORT_ERR = ""
-except Exception as e:
-    SHAZAM_AVAILABLE = False
-    SHAZAM_IMPORT_ERR = str(e)
 
 TRANSLIT_MAP = {
     'а': 'a', 'б': 'b', 'в': 'v', 'г': 'g', 'д': 'd', 'е': 'e', 'ё': 'yo',
@@ -32,8 +20,22 @@ TRANSLIT_MAP = {
     'Ъ': '', 'Ы': 'Y', 'Ь': '', 'Э': 'E', 'Ю': 'Yu', 'Я': 'Ya'
 }
 
+GENERIC_NAMES = {
+    "track 1", "track 01", "track01", "untitled", "noname", "no name",
+    "sequence", "song", "midi", "music", "new song", "by", "created by"
+}
+
 def to_translit(text: str) -> str:
     return ''.join(TRANSLIT_MAP.get(ch, ch) for ch in text)
+
+def clean_filename_text(filename: str) -> str:
+    """Очищает имя файла от тегов (XG), [GS], номеров треков и подчёркиваний."""
+    name = os.path.splitext(filename)[0]
+    name = re.sub(r'[\(\[\{]\s*(xg|gs|gm|gm2|karaoke|kar|midi|mid|demo)\s*[\)\]\}]', '', name, flags=re.IGNORECASE)
+    name = re.sub(r'^\d{1,3}[\s._-]+', '', name)
+    name = name.replace('_', ' ')
+    name = re.sub(r'\s+', ' ', name).strip(' -.')
+    return name if name else os.path.splitext(filename)[0]
 
 def extract_raw_bytes(mido_str: str) -> bytes:
     if not mido_str:
@@ -47,13 +49,11 @@ def smart_decode_bytes(raw: bytes) -> str:
     if not raw:
         return ""
 
-    # 1. Чистый ASCII или строгий UTF-8
     try:
         return raw.decode('utf-8')
     except UnicodeDecodeError:
         pass
 
-    # 2. Если есть байты кириллицы Windows-1251 (0xC0..0xFF, 0xA8, 0xB8) — проверяем CP1251 раньше CP1250
     cyr_bytes = sum(1 for b in raw if (0xC0 <= b <= 0xFF) or b in (0xA8, 0xB8))
     if cyr_bytes >= 2:
         try:
@@ -61,7 +61,6 @@ def smart_decode_bytes(raw: bytes) -> str:
         except UnicodeDecodeError:
             pass
 
-    # 3. Все остальные кодировки и языки (китайский, японский, арабский, польский, немецкий и др.)
     best = from_bytes(raw).best()
     if best is not None:
         return str(best)
@@ -74,28 +73,35 @@ def encode_for_mido(text: str, encoding: str = 'utf-8') -> str:
     except Exception:
         return text.encode('utf-8').decode('latin1')
 
-def find_fluidsynth_exe() -> str | None:
-    app_dir = os.path.dirname(sys.executable) if getattr(sys, 'frozen', False) else os.path.dirname(os.path.abspath(__file__))
-    for name in ("fluidsynth.exe", "fluidsynth"):
-        local_bin = os.path.join(app_dir, name)
-        if os.path.exists(local_bin):
-            return local_bin
-    return shutil.which("fluidsynth")
-
-def analyze_midi(filepath: str) -> tuple[str, bytes, str]:
-    """Возвращает (декодированное_название, исходные_байты, формат_MIDI)."""
+def analyze_midi(filepath: str) -> tuple[str, bytes, str, str]:
+    """Возвращает (название_трека, исходные_байты, формат_MIDI, запасное_название_из_тегов)."""
     try:
         mid = mido.MidiFile(filepath, clip=True)
         smf_type = f"SMF {mid.type}"
         standards = set()
         track_title = ""
         raw_bytes = b""
+        fallback_title = ""
 
-        for track in mid.tracks:
+        for t_idx, track in enumerate(mid.tracks):
             for msg in track:
-                if msg.type == 'track_name' and not track_title and msg.name.strip():
-                    raw_bytes = extract_raw_bytes(msg.name)
-                    track_title = smart_decode_bytes(raw_bytes)
+                if msg.type == 'track_name' and msg.name.strip():
+                    rb = extract_raw_bytes(msg.name)
+                    decoded = smart_decode_bytes(rb).strip()
+                    if t_idx == 0 and not track_title:
+                        track_title = decoded
+                        raw_bytes = rb
+                    elif not track_title and decoded.lower() not in GENERIC_NAMES:
+                        track_title = decoded
+                        raw_bytes = rb
+                    elif not fallback_title and decoded.lower() not in GENERIC_NAMES:
+                        fallback_title = decoded
+                elif msg.type in ('text', 'copyright') and not fallback_title:
+                    text_val = getattr(msg, 'text', '').strip()
+                    if text_val and len(text_val) < 120 and not text_val.startswith(('@', 'Creator:', 'Soft')):
+                        decoded_txt = smart_decode_bytes(extract_raw_bytes(text_val)).strip()
+                        if decoded_txt.lower() not in GENERIC_NAMES:
+                            fallback_title = decoded_txt
                 elif msg.type == 'sysex':
                     data = msg.data
                     if len(data) >= 4 and data[0] == 0x7E and data[2] == 0x09 and data[3] == 0x01:
@@ -108,9 +114,9 @@ def analyze_midi(filepath: str) -> tuple[str, bytes, str]:
                         standards.add("XG")
 
         std_str = "/".join(sorted(standards)) if standards else "Standard"
-        return track_title, raw_bytes, f"{smf_type} ({std_str})"
+        return track_title, raw_bytes, f"{smf_type} ({std_str})", fallback_title
     except Exception as e:
-        return f"[Ошибка: {e}]", b"", "Unknown"
+        return f"[Ошибка: {e}]", b"", "Unknown", ""
 
 def set_midi_track_name(filepath: str, new_name: str, all_tracks: bool = False, backup: bool = True, encoding: str = 'utf-8'):
     if backup:
@@ -188,26 +194,11 @@ class MidiMetaEditorApp:
 
         self.files_data = {}
         self.raw_titles = {}
-        self.sf2_path = tk.StringVar(value=self._find_default_sf2())
         self.backup_var = tk.BooleanVar(value=True)
         self.all_tracks_var = tk.BooleanVar(value=False)
+        self.save_encoding_var = tk.StringVar(value="utf-8")
 
         self._build_ui()
-
-    def _find_default_sf2(self) -> str:
-        app_dir = os.path.dirname(sys.executable) if getattr(sys, 'frozen', False) else os.path.dirname(os.path.abspath(__file__))
-        candidates = [
-            os.path.join(app_dir, "soundfont.sf2"),
-            os.path.join(app_dir, "GeneralUser.sf2"),
-            "soundfont.sf2",
-            "GeneralUser.sf2",
-            "/usr/share/sounds/sf2/FluidR3_GM.sf2",
-            "/usr/share/soundfonts/default.sf2",
-        ]
-        for path in candidates:
-            if os.path.exists(path):
-                return os.path.abspath(path)
-        return ""
 
     @staticmethod
     def _display_text(text: str) -> str:
@@ -218,10 +209,19 @@ class MidiMetaEditorApp:
         top_frame.pack(fill=tk.X)
 
         ttk.Button(top_frame, text="📂 Открыть папку с MIDI", command=self.load_folder).pack(side=tk.LEFT, padx=5)
-        ttk.Button(top_frame, text="🎹 Выбрать SoundFont (.sf2)", command=self.select_sf2).pack(side=tk.LEFT, padx=5)
 
         ttk.Checkbutton(top_frame, text="Делать бэкап (.bak)", variable=self.backup_var).pack(side=tk.RIGHT, padx=5)
         ttk.Checkbutton(top_frame, text="Писать во все дорожки", variable=self.all_tracks_var).pack(side=tk.RIGHT, padx=5)
+
+        enc_box = ttk.Combobox(
+            top_frame,
+            textvariable=self.save_encoding_var,
+            values=["utf-8", "cp1251"],
+            state="readonly",
+            width=8
+        )
+        enc_box.pack(side=tk.RIGHT, padx=5)
+        ttk.Label(top_frame, text="Кодировка записи:").pack(side=tk.RIGHT)
 
         actions_frame = ttk.LabelFrame(
             self.root,
@@ -231,10 +231,12 @@ class MidiMetaEditorApp:
         actions_frame.pack(fill=tk.X, padx=10, pady=5)
 
         ttk.Button(actions_frame, text="📄 Взять из имени файла", command=self.action_from_filename).pack(side=tk.LEFT, padx=4)
+        ttk.Button(actions_frame, text="🧹 Очистить имя файла", command=self.action_clean_filename).pack(side=tk.LEFT, padx=4)
         ttk.Button(actions_frame, text="Empty → Имя файла", command=self.action_fill_empty).pack(side=tk.LEFT, padx=4)
+        ttk.Button(actions_frame, text="🔍 Искать в других тегах", command=self.action_from_fallback_tags).pack(side=tk.LEFT, padx=4)
         ttk.Button(actions_frame, text="🔤 Принудительно CP1251", command=self.action_fix_encoding).pack(side=tk.LEFT, padx=4)
         ttk.Button(actions_frame, text="🌐 В транслит", command=self.action_translit).pack(side=tk.LEFT, padx=4)
-        ttk.Button(actions_frame, text="🎵 Определить по звуку (Shazam)", command=self.action_recognize_audio).pack(side=tk.LEFT, padx=4)
+        ttk.Button(actions_frame, text="↩️ Откатить", command=self.action_revert).pack(side=tk.RIGHT, padx=4)
 
         table_frame = ttk.Frame(self.root, padding=10)
         table_frame.pack(fill=tk.BOTH, expand=True)
@@ -247,11 +249,11 @@ class MidiMetaEditorApp:
         self.tree.heading("new_title", text="Новое название (двойной клик)")
         self.tree.heading("status", text="Статус")
 
-        self.tree.column("filename", width=210, minwidth=120, stretch=False)
+        self.tree.column("filename", width=220, minwidth=120, stretch=False)
         self.tree.column("format", width=115, minwidth=95, stretch=False)
-        self.tree.column("current_title", width=265, minwidth=150, stretch=False)
-        self.tree.column("new_title", width=265, minwidth=150, stretch=False)
-        self.tree.column("status", width=300, minwidth=160, stretch=True)
+        self.tree.column("current_title", width=275, minwidth=150, stretch=False)
+        self.tree.column("new_title", width=275, minwidth=150, stretch=False)
+        self.tree.column("status", width=260, minwidth=150, stretch=True)
 
         v_scroll = ttk.Scrollbar(table_frame, orient=tk.VERTICAL, command=self.tree.yview)
         h_scroll = ttk.Scrollbar(table_frame, orient=tk.HORIZONTAL, command=self.tree.xview)
@@ -298,30 +300,25 @@ class MidiMetaEditorApp:
             for file in sorted(files):
                 if file.lower().endswith((".mid", ".midi")):
                     full_path = os.path.join(root_dir, file)
-                    current_title, raw_bytes, midi_format = analyze_midi(full_path)
+                    current_title, raw_bytes, midi_format, fallback_title = analyze_midi(full_path)
                     disp = self._display_text(current_title)
+                    status = "Загружен"
+                    if not current_title and fallback_title:
+                        status = f"Есть тег: {fallback_title[:25]}"
                     item_id = self.tree.insert(
                         "", tk.END,
-                        values=(file, midi_format, disp, disp, "Загружен")
+                        values=(file, midi_format, disp, disp, status)
                     )
                     self.files_data[item_id] = full_path
                     self.raw_titles[item_id] = {
                         "current": current_title,
                         "new": current_title,
-                        "bytes": raw_bytes
+                        "bytes": raw_bytes,
+                        "fallback": fallback_title
                     }
                     count += 1
 
         self.status_label.config(text=f"Найдено MIDI файлов: {count}")
-
-    def select_sf2(self):
-        path = filedialog.askopenfilename(
-            title="Выберите SoundFont файл (.sf2)",
-            filetypes=[("SoundFont files", "*.sf2"), ("All files", "*.*")]
-        )
-        if path:
-            self.sf2_path.set(path)
-            self.status_label.config(text=f"SoundFont подключён: {os.path.basename(path)}")
 
     def on_double_click(self, event):
         item_id = self.tree.identify_row(event.y)
@@ -339,14 +336,26 @@ class MidiMetaEditorApp:
             base_name = os.path.splitext(vals[0])[0]
             self._update_row_new_title(item_id, base_name, "Из имени файла")
 
+    def action_clean_filename(self):
+        for item_id in self._target_items():
+            vals = self.tree.item(item_id, "values")
+            cleaned = clean_filename_text(vals[0])
+            self._update_row_new_title(item_id, cleaned, "Очищено из имени")
+
     def action_fill_empty(self):
         for item_id in self._target_items():
             vals = self.tree.item(item_id, "values")
             raw_cur = self.raw_titles[item_id]["current"]
             clean_current = raw_cur.strip(" \r\n\t-_.*#@!0123456789")
-            if not raw_cur.strip() or not clean_current:
-                base_name = os.path.splitext(vals[0])[0]
+            if not raw_cur.strip() or not clean_current or raw_cur.strip().lower() in GENERIC_NAMES:
+                base_name = clean_filename_text(vals[0])
                 self._update_row_new_title(item_id, base_name, "Заполнено (было пусто)")
+
+    def action_from_fallback_tags(self):
+        for item_id in self._target_items():
+            fb = self.raw_titles[item_id].get("fallback", "")
+            if fb:
+                self._update_row_new_title(item_id, fb, "Из доп. тегов MIDI")
 
     def action_fix_encoding(self):
         for item_id in self._target_items():
@@ -363,96 +372,16 @@ class MidiMetaEditorApp:
             if trans != raw_new:
                 self._update_row_new_title(item_id, trans, "Транслит")
 
-    def action_recognize_audio(self):
-        if not SHAZAM_AVAILABLE:
-            messagebox.showerror("Ошибка ShazamIO", f"Модуль shazamio недоступен:\n{SHAZAM_IMPORT_ERR}")
-            return
-
-        fs_bin = find_fluidsynth_exe()
-        if not fs_bin:
-            messagebox.showerror(
-                "Не найден FluidSynth",
-                "Не найден fluidsynth.exe рядом с программой или в системном PATH."
-            )
-            return
-
-        sf2 = self.sf2_path.get()
-        if not sf2 or not os.path.exists(sf2):
-            messagebox.showwarning(
-                "Нужен SoundFont (.sf2)",
-                "Для синтеза звука из MIDI укажите SoundFont-файл (.sf2) через кнопку 'Выбрать SoundFont'."
-            )
-            return
-
-        items = self._target_items()
-        if not items:
-            return
-
-        self.status_label.config(text="Запуск распознавания по звуку...")
-        threading.Thread(target=self._recognize_worker, args=(items, sf2, fs_bin), daemon=True).start()
-
-    def _recognize_worker(self, items, sf2_path, fs_bin):
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        shazam = Shazam()
-        creation_flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
-
-        for idx, item_id in enumerate(items, 1):
-            midi_path = self.files_data[item_id]
-            vals = list(self.tree.item(item_id, "values"))
-            self.root.after(0, lambda v=vals[0], i=idx, t=len(items): self.status_label.config(
-                text=f"[{i}/{t}] Синтез и поиск: {v}..."
-            ))
-
-            wav_path = None
-            try:
-                with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp_wav:
-                    wav_path = tmp_wav.name
-
-                cmd = [fs_bin, "-ni", "-F", wav_path, "-r", "22050", sf2_path, midi_path]
-                proc = subprocess.run(
-                    cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    timeout=30,
-                    creationflags=creation_flags
-                )
-                if proc.returncode != 0 or not os.path.exists(wav_path) or os.path.getsize(wav_path) < 1000:
-                    err_msg = proc.stderr.decode('utf-8', errors='ignore').strip()[:60] or f"код {proc.returncode}"
-                    vals[4] = f"Ошибка FluidSynth: {err_msg}"
-                    self.root.after(0, lambda iid=item_id, v=vals: self.tree.item(iid, values=v))
-                    continue
-
-                result = loop.run_until_complete(shazam.recognize(wav_path))
-
-                track_info = result.get("track")
-                if track_info:
-                    title = track_info.get("title", "")
-                    subtitle = track_info.get("subtitle", "")
-                    recognized_name = f"{subtitle} - {title}".strip(" -")
-                    self.root.after(0, lambda iid=item_id, name=recognized_name: self._update_row_new_title(
-                        iid, name, "✅ Распознано"
-                    ))
-                else:
-                    vals[4] = "❌ Не найдено в Shazam"
-                    self.root.after(0, lambda iid=item_id, v=vals: self.tree.item(iid, values=v))
-
-            except Exception as e:
-                vals[4] = f"Ошибка: {str(e)[:60]}"
-                self.root.after(0, lambda iid=item_id, v=vals: self.tree.item(iid, values=v))
-            finally:
-                if wav_path and os.path.exists(wav_path):
-                    try:
-                        os.remove(wav_path)
-                    except OSError:
-                        pass
-
-        loop.close()
-        self.root.after(0, lambda: self.status_label.config(text="Распознавание завершено."))
+    def action_revert(self):
+        for item_id in self._target_items():
+            orig = self.raw_titles[item_id]["current"]
+            if self.raw_titles[item_id]["new"] != orig:
+                self._update_row_new_title(item_id, orig, "Откат к исходному")
 
     def save_all(self):
         changed = 0
         errors = 0
+        enc = self.save_encoding_var.get()
         for item_id in self.tree.get_children():
             old_raw = self.raw_titles[item_id]["current"]
             new_raw = self.raw_titles[item_id]["new"]
@@ -465,12 +394,12 @@ class MidiMetaEditorApp:
                         new_raw,
                         all_tracks=self.all_tracks_var.get(),
                         backup=self.backup_var.get(),
-                        encoding='utf-8'
+                        encoding=enc
                     )
                     self.raw_titles[item_id]["current"] = new_raw
-                    self.raw_titles[item_id]["bytes"] = new_raw.encode('utf-8')
+                    self.raw_titles[item_id]["bytes"] = new_raw.encode(enc, errors='replace')
                     vals[2] = self._display_text(new_raw)
-                    vals[4] = "💾 Сохранено"
+                    vals[4] = f"💾 Сохранено ({enc})"
                     self.tree.item(item_id, values=vals)
                     changed += 1
                 except Exception as e:
