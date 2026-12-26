@@ -17,10 +17,10 @@ jobs:
       matrix:
         include:
           - arch: x64
-            arch_filter: "64"
+            fs_pattern: "*win10-x64*.zip"
             archive_name: MidiMetaEditor-Windows-x64.zip
           - arch: x86
-            arch_filter: "x86"
+            fs_pattern: "*win10-x86*.zip"
             archive_name: MidiMetaEditor-Windows-x86.zip
     runs-on: windows-latest
     steps:
@@ -37,21 +37,21 @@ jobs:
           pip install -r requirements.txt pyinstaller
 
       - name: Build application
-        run: pyinstaller --noconfirm --onedir --windowed --name "MidiMetaEditor" main.py
+        run: >
+          pyinstaller --noconfirm --onedir --windowed
+          --collect-all shazamio --collect-all shazamio_core
+          --name "MidiMetaEditor" main.py
 
       - name: Bundle FluidSynth from official GitHub release
-        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          $assets = gh release view --repo FluidSynth/fluidsynth --json assets --jq ".assets[].name"
-          $target = $assets | Where-Object { $_ -match "win" -and $_ -match "${{ matrix.arch_filter }}" -and $_ -match "\.zip$" } | Select-Object -First 1
-          if ($target) {
-            gh release download --repo FluidSynth/fluidsynth --pattern "$target" --output "fluidsynth.zip"
-            Expand-Archive -Path "fluidsynth.zip" -DestinationPath "fs_temp" -Force
-            Copy-Item -Path "fs_temp/bin/*" -Destination "dist/MidiMetaEditor/" -Force
-          }
+          gh release download --repo FluidSynth/fluidsynth --pattern "${{ matrix.fs_pattern }}" --output "fluidsynth.zip"
+          Expand-Archive -Path "fluidsynth.zip" -DestinationPath "fs_temp" -Force
+          $fsExe = Get-ChildItem -Path "fs_temp" -Filter "fluidsynth.exe" -Recurse | Select-Object -First 1
+          if (-not $fsExe) { throw "fluidsynth.exe not found in archive" }
+          Copy-Item -Path "$($fsExe.DirectoryName)/*" -Destination "dist/MidiMetaEditor/" -Force
 
       - name: Package into ZIP
         shell: pwsh
