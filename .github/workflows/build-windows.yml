@@ -17,10 +17,8 @@ jobs:
       matrix:
         include:
           - arch: x64
-            fs_pattern: "*win10-x64*.zip"
             archive_name: MidiMetaEditor-Windows-x64.zip
           - arch: x86
-            fs_pattern: "*win10-x86*.zip"
             archive_name: MidiMetaEditor-Windows-x86.zip
     runs-on: windows-latest
     steps:
@@ -31,27 +29,13 @@ jobs:
           python-version: '3.11'
           architecture: ${{ matrix.arch }}
 
-      - name: Install Python dependencies
+      - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
 
       - name: Build application
-        run: >
-          pyinstaller --noconfirm --onedir --windowed
-          --collect-all shazamio --collect-all shazamio_core
-          --name "MidiMetaEditor" main.py
-
-      - name: Bundle FluidSynth from official GitHub release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: pwsh
-        run: |
-          gh release download --repo FluidSynth/fluidsynth --pattern "${{ matrix.fs_pattern }}" --output "fluidsynth.zip"
-          Expand-Archive -Path "fluidsynth.zip" -DestinationPath "fs_temp" -Force
-          $fsExe = Get-ChildItem -Path "fs_temp" -Filter "fluidsynth.exe" -Recurse | Select-Object -First 1
-          if (-not $fsExe) { throw "fluidsynth.exe not found in archive" }
-          Copy-Item -Path "$($fsExe.DirectoryName)/*" -Destination "dist/MidiMetaEditor/" -Force
+        run: pyinstaller --noconfirm --onedir --windowed --name "MidiMetaEditor" main.py
 
       - name: Package into ZIP
         shell: pwsh
