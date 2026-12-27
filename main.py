@@ -22,8 +22,13 @@ TRANSLIT_MAP = {
 
 GENERIC_NAMES = {
     "track 1", "track 01", "track01", "untitled", "noname", "no name",
-    "sequence", "song", "midi", "music", "new song", "by", "created by"
+    "sequence", "song", "midi", "music", "new song", "by", "created by",
+    "неизв.автор", "неизв. автор", "unknown"
 }
+
+JUNK_TAG_PREFIXES = (
+    "@", "creator:", "soft", "converted with", "http://", "https://", "www."
+)
 
 def to_translit(text: str) -> str:
     return ''.join(TRANSLIT_MAP.get(ch, ch) for ch in text)
@@ -31,11 +36,31 @@ def to_translit(text: str) -> str:
 def clean_filename_text(filename: str) -> str:
     """Очищает имя файла от тегов (XG), [GS], номеров треков и подчёркиваний."""
     name = os.path.splitext(filename)[0]
-    name = re.sub(r'[\(\[\{]\s*(xg|gs|gm|gm2|karaoke|kar|midi|mid|demo)\s*[\)\]\}]', '', name, flags=re.IGNORECASE)
+    name = re.sub(r'[\(\[\{]\s*(xg|gs|gm|gm2|karaoke|kar|midi|mid|demo|psu)\s*[\)\]\}]', '', name, flags=re.IGNORECASE)
     name = re.sub(r'^\d{1,3}[\s._-]+', '', name)
     name = name.replace('_', ' ')
     name = re.sub(r'\s+', ' ', name).strip(' -.')
     return name if name else os.path.splitext(filename)[0]
+
+def clean_tag_value(text: str) -> str:
+    """Очищает тег от рамок из символов '====' и лишних пробелов."""
+    cleaned = re.sub(r'[=\-*#_~]{3,}', ' ', text)
+    cleaned = " ".join(cleaned.split()).strip()
+    return cleaned
+
+def is_useful_tag(text: str) -> bool:
+    low = text.lower().strip()
+    if not low or len(low) < 2 or len(low) > 120:
+        return False
+    if low in GENERIC_NAMES:
+        return False
+    if any(low.startswith(p) for p in JUNK_TAG_PREFIXES):
+        return False
+    # Отсеиваем дубли слов вроде "неизв.автор неизв.автор"
+    parts = low.split()
+    if len(parts) == 2 and parts[0] == parts[1] and parts[0] in GENERIC_NAMES:
+        return False
+    return True
 
 def extract_raw_bytes(mido_str: str) -> bytes:
     if not mido_str:
@@ -74,14 +99,14 @@ def encode_for_mido(text: str, encoding: str = 'utf-8') -> str:
         return text.encode('utf-8').decode('latin1')
 
 def analyze_midi(filepath: str) -> tuple[str, bytes, str, str]:
-    """Возвращает (название_трека, исходные_байты, формат_MIDI, запасное_название_из_тегов)."""
+    """Возвращает (название_трека, исходные_байты, формат_MIDI, доп_инфо_из_тегов)."""
     try:
         mid = mido.MidiFile(filepath, clip=True)
         smf_type = f"SMF {mid.type}"
         standards = set()
         track_title = ""
         raw_bytes = b""
-        fallback_title = ""
+        extra_tags = []
 
         for t_idx, track in enumerate(mid.tracks):
             for msg in track:
@@ -94,14 +119,17 @@ def analyze_midi(filepath: str) -> tuple[str, bytes, str, str]:
                     elif not track_title and decoded.lower() not in GENERIC_NAMES:
                         track_title = decoded
                         raw_bytes = rb
-                    elif not fallback_title and decoded.lower() not in GENERIC_NAMES:
-                        fallback_title = decoded
-                elif msg.type in ('text', 'copyright') and not fallback_title:
+                    else:
+                        cleaned = clean_tag_value(decoded)
+                        if is_useful_tag(cleaned) and cleaned.lower() != track_title.lower() and cleaned not in extra_tags:
+                            extra_tags.append(cleaned)
+                elif msg.type in ('text', 'copyright'):
                     text_val = getattr(msg, 'text', '').strip()
-                    if text_val and len(text_val) < 120 and not text_val.startswith(('@', 'Creator:', 'Soft')):
+                    if text_val:
                         decoded_txt = smart_decode_bytes(extract_raw_bytes(text_val)).strip()
-                        if decoded_txt.lower() not in GENERIC_NAMES:
-                            fallback_title = decoded_txt
+                        cleaned = clean_tag_value(decoded_txt)
+                        if is_useful_tag(cleaned) and cleaned.lower() != track_title.lower() and cleaned not in extra_tags:
+                            extra_tags.append(cleaned)
                 elif msg.type == 'sysex':
                     data = msg.data
                     if len(data) >= 4 and data[0] == 0x7E and data[2] == 0x09 and data[3] == 0x01:
@@ -114,7 +142,8 @@ def analyze_midi(filepath: str) -> tuple[str, bytes, str, str]:
                         standards.add("XG")
 
         std_str = "/".join(sorted(standards)) if standards else "Standard"
-        return track_title, raw_bytes, f"{smf_type} ({std_str})", fallback_title
+        extra_str = " | ".join(extra_tags[:2])
+        return track_title, raw_bytes, f"{smf_type} ({std_str})", extra_str
     except Exception as e:
         return f"[Ошибка: {e}]", b"", "Unknown", ""
 
@@ -190,7 +219,7 @@ class MidiMetaEditorApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("MIDI Meta Editor (Open Source)")
-        self.root.geometry("1220x660")
+        self.root.geometry("1260x660")
 
         self.files_data = {}
         self.raw_titles = {}
@@ -233,7 +262,7 @@ class MidiMetaEditorApp:
         ttk.Button(actions_frame, text="📄 Взять из имени файла", command=self.action_from_filename).pack(side=tk.LEFT, padx=4)
         ttk.Button(actions_frame, text="🧹 Очистить имя файла", command=self.action_clean_filename).pack(side=tk.LEFT, padx=4)
         ttk.Button(actions_frame, text="Empty → Имя файла", command=self.action_fill_empty).pack(side=tk.LEFT, padx=4)
-        ttk.Button(actions_frame, text="🔍 Искать в других тегах", command=self.action_from_fallback_tags).pack(side=tk.LEFT, padx=4)
+        ttk.Button(actions_frame, text="➕ Дописать из тегов (2-я строка)", command=self.action_append_extra_tags).pack(side=tk.LEFT, padx=4)
         ttk.Button(actions_frame, text="🔤 Принудительно CP1251", command=self.action_fix_encoding).pack(side=tk.LEFT, padx=4)
         ttk.Button(actions_frame, text="🌐 В транслит", command=self.action_translit).pack(side=tk.LEFT, padx=4)
         ttk.Button(actions_frame, text="↩️ Откатить", command=self.action_revert).pack(side=tk.RIGHT, padx=4)
@@ -249,11 +278,11 @@ class MidiMetaEditorApp:
         self.tree.heading("new_title", text="Новое название (двойной клик)")
         self.tree.heading("status", text="Статус")
 
-        self.tree.column("filename", width=220, minwidth=120, stretch=False)
+        self.tree.column("filename", width=210, minwidth=120, stretch=False)
         self.tree.column("format", width=115, minwidth=95, stretch=False)
-        self.tree.column("current_title", width=275, minwidth=150, stretch=False)
-        self.tree.column("new_title", width=275, minwidth=150, stretch=False)
-        self.tree.column("status", width=260, minwidth=150, stretch=True)
+        self.tree.column("current_title", width=270, minwidth=150, stretch=False)
+        self.tree.column("new_title", width=330, minwidth=180, stretch=False)
+        self.tree.column("status", width=240, minwidth=140, stretch=True)
 
         v_scroll = ttk.Scrollbar(table_frame, orient=tk.VERTICAL, command=self.tree.yview)
         h_scroll = ttk.Scrollbar(table_frame, orient=tk.HORIZONTAL, command=self.tree.xview)
@@ -267,6 +296,7 @@ class MidiMetaEditorApp:
         table_frame.columnconfigure(0, weight=1)
 
         self.tree.bind("<Double-1>", self.on_double_click)
+        self.tree.bind("<Shift-MouseWheel>", lambda e: self.tree.xview_scroll(int(-1 * (e.delta / 120)), "units"))
 
         bottom_frame = ttk.Frame(self.root, padding=10)
         bottom_frame.pack(fill=tk.X)
@@ -300,11 +330,11 @@ class MidiMetaEditorApp:
             for file in sorted(files):
                 if file.lower().endswith((".mid", ".midi")):
                     full_path = os.path.join(root_dir, file)
-                    current_title, raw_bytes, midi_format, fallback_title = analyze_midi(full_path)
+                    current_title, raw_bytes, midi_format, extra_tags = analyze_midi(full_path)
                     disp = self._display_text(current_title)
                     status = "Загружен"
-                    if not current_title and fallback_title:
-                        status = f"Есть тег: {fallback_title[:25]}"
+                    if extra_tags:
+                        status = f"Доп. тег: {extra_tags[:28]}"
                     item_id = self.tree.insert(
                         "", tk.END,
                         values=(file, midi_format, disp, disp, status)
@@ -314,7 +344,7 @@ class MidiMetaEditorApp:
                         "current": current_title,
                         "new": current_title,
                         "bytes": raw_bytes,
-                        "fallback": fallback_title
+                        "extra": extra_tags
                     }
                     count += 1
 
@@ -351,11 +381,17 @@ class MidiMetaEditorApp:
                 base_name = clean_filename_text(vals[0])
                 self._update_row_new_title(item_id, base_name, "Заполнено (было пусто)")
 
-    def action_from_fallback_tags(self):
+    def action_append_extra_tags(self):
         for item_id in self._target_items():
-            fb = self.raw_titles[item_id].get("fallback", "")
-            if fb:
-                self._update_row_new_title(item_id, fb, "Из доп. тегов MIDI")
+            extra = self.raw_titles[item_id].get("extra", "")
+            if not extra:
+                continue
+            cur_new = self.raw_titles[item_id]["new"].strip()
+            if not cur_new or cur_new.lower() in GENERIC_NAMES:
+                self._update_row_new_title(item_id, extra, "Взято из тега")
+            elif extra.lower() not in cur_new.lower():
+                combined = f"{cur_new}\n{extra}"
+                self._update_row_new_title(item_id, combined, "+ Дописана 2-я строка")
 
     def action_fix_encoding(self):
         for item_id in self._target_items():
