@@ -2,7 +2,7 @@ import os
 import re
 import shutil
 import tkinter as tk
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import filedialog, messagebox, ttk
 
 import mido
 from charset_normalizer import from_bytes
@@ -24,7 +24,6 @@ def to_translit(text: str) -> str:
     return ''.join(TRANSLIT_MAP.get(ch, ch) for ch in text)
 
 def clean_title_string(text: str) -> str:
-    """Очищает название от мусора (*XG, (XG), [GS], номеров 01_, подчёркиваний)."""
     cleaned = re.sub(r'[\(\[\{]\s*(xg|gs|gm|gm2|karaoke|kar|midi|mid|demo|psu)\s*[\)\]\}]', '', text, flags=re.IGNORECASE)
     cleaned = re.sub(r'\*\s*(xg|gs|gm|gm2)\b', '', cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r'^\d{1,3}[\s._-]+', '', cleaned)
@@ -69,9 +68,54 @@ def encode_for_mido(text: str, encoding: str = 'utf-8') -> str:
         return text.encode(encoding, errors='replace').decode('latin1')
     except Exception:
         return text.encode('utf-8').decode('latin1')
+def bind_standard_edit_menu(widget):
+    def delete_selection():
+        try:
+            if isinstance(widget, tk.Text):
+                if widget.tag_ranges("sel"):
+                    widget.delete("sel.first", "sel.last")
+            else:
+                if widget.selection_present():
+                    widget.delete("sel.first", "sel.last")
+        except tk.TclError:
+            pass
+
+    menu = tk.Menu(widget, tearoff=0)
+    menu.add_command(label="Вырезать", command=lambda: widget.event_generate("<<Cut>>"))
+    menu.add_command(label="Копировать", command=lambda: widget.event_generate("<<Copy>>"))
+    menu.add_command(label="Вставить", command=lambda: widget.event_generate("<<Paste>>"))
+    menu.add_command(label="Удалить", command=delete_selection)
+    menu.add_separator()
+    if isinstance(widget, tk.Text):
+        menu.add_command(label="Выделить всё", command=lambda: widget.tag_add("sel", "1.0", "end"))
+    else:
+        menu.add_command(label="Выделить всё", command=lambda: widget.select_range(0, "end"))
+
+    def show_menu(event):
+        widget.focus_set()
+        menu.tk_popup(event.x_root, event.y_root)
+
+    def on_ctrl_key(event):
+        if event.keycode == 67:
+            widget.event_generate("<<Copy>>")
+            return "break"
+        elif event.keycode == 86:
+            widget.event_generate("<<Paste>>")
+            return "break"
+        elif event.keycode == 88:
+            widget.event_generate("<<Cut>>")
+            return "break"
+        elif event.keycode == 65:
+            if isinstance(widget, tk.Text):
+                widget.tag_add("sel", "1.0", "end")
+            else:
+                widget.select_range(0, "end")
+            return "break"
+
+    widget.bind("<Button-3>", show_menu)
+    widget.bind("<Control-KeyPress>", on_ctrl_key)
 
 def read_midi_full_meta(filepath: str) -> dict:
-    """Читает все раздельные метаданные файла: главное название, copyright, text и список всех дорожек."""
     try:
         mid = mido.MidiFile(filepath, clip=True)
         smf_type = f"SMF {mid.type}"
@@ -142,7 +186,6 @@ def write_midi_full_meta(
     backup: bool = True,
     encoding: str = 'utf-8'
 ):
-    """Записывает раздельные метаданные обратно в MIDI-файл."""
     if backup:
         bak_path = filepath + ".bak"
         if not os.path.exists(bak_path):
@@ -152,7 +195,6 @@ def write_midi_full_meta(
     if not mid.tracks:
         return
 
-    # 1. Обновляем имена дорожек (если передан полный список — пишем каждую, иначе только 0-ю)
     if track_names is not None:
         for idx, track in enumerate(mid.tracks):
             if idx >= len(track_names):
@@ -178,7 +220,6 @@ def write_midi_full_meta(
         if not found:
             mid.tracks[0].insert(0, mido.MetaMessage('track_name', name=enc_title, time=0))
 
-    # 2. Обновляем Copyright (если редактировался в карточке файла)
     if copyright_text is not None:
         enc_copy = encode_for_mido(copyright_text, encoding)
         found_copy = False
@@ -193,7 +234,6 @@ def write_midi_full_meta(
         if not found_copy and copyright_text.strip():
             mid.tracks[0].insert(0, mido.MetaMessage('copyright', text=enc_copy, time=0))
 
-    # 3. Обновляем Text / Комментарий (если редактировался в карточке файла)
     if comment_text is not None:
         enc_comm = encode_for_mido(comment_text, encoding)
         found_text = False
@@ -209,58 +249,77 @@ def write_midi_full_meta(
             mid.tracks[0].insert(0, mido.MetaMessage('text', text=enc_comm, time=0))
 
     mid.save(filepath)
+
 class FullMetaEditorDialog(tk.Toplevel):
-    """Окно раздельного редактирования всех полей одного MIDI-файла."""
     def __init__(self, parent, filename: str, meta: dict):
         super().__init__(parent)
         self.title(f"Карточка метаданных: {filename}")
-        self.geometry("680x540")
+        self.geometry("720x580")
         self.resizable(True, True)
         self.filename = filename
         self.result = None
 
-        # Блок 1: Главное название (Track 0)
         title_frame = ttk.LabelFrame(self, text="1. Название композиции (Track 0 — track_name)", padding=8)
         title_frame.pack(fill=tk.X, padx=10, pady=(10, 5))
 
         self.title_var = tk.StringVar(value=meta.get("title", ""))
         title_entry = ttk.Entry(title_frame, textvariable=self.title_var, font=("Segoe UI", 10))
         title_entry.pack(fill=tk.X, pady=(0, 5))
+        bind_standard_edit_menu(title_entry)
 
         t_btns = ttk.Frame(title_frame)
         t_btns.pack(fill=tk.X)
         ttk.Button(t_btns, text="Взять из имени файла", command=self._fill_from_filename).pack(side=tk.LEFT, padx=(0, 5))
         ttk.Button(t_btns, text="Очистить от тегов (*XG/GS)", command=self._clean_title).pack(side=tk.LEFT)
 
-        # Блок 2: Авторские права (Copyright)
         copy_frame = ttk.LabelFrame(self, text="2. Авторские права / Издатель (copyright)", padding=8)
         copy_frame.pack(fill=tk.X, padx=10, pady=5)
 
         self.copy_var = tk.StringVar(value=meta.get("copyright", ""))
-        ttk.Entry(copy_frame, textvariable=self.copy_var, font=("Segoe UI", 10)).pack(fill=tk.X)
+        copy_entry = ttk.Entry(copy_frame, textvariable=self.copy_var, font=("Segoe UI", 10))
+        copy_entry.pack(fill=tk.X)
+        bind_standard_edit_menu(copy_entry)
 
-        # Блок 3: Текст / Примечания (Text)
         text_frame = ttk.LabelFrame(self, text="3. Текст / Примечания внутри MIDI (text)", padding=8)
         text_frame.pack(fill=tk.X, padx=10, pady=5)
 
-        self.text_widget = tk.Text(text_frame, wrap=tk.WORD, height=4, font=("Segoe UI", 9))
+        self.text_widget = tk.Text(text_frame, wrap=tk.WORD, height=3, font=("Segoe UI", 9))
         self.text_widget.insert("1.0", meta.get("text", ""))
         self.text_widget.pack(fill=tk.X)
+        bind_standard_edit_menu(self.text_widget)
 
-        # Блок 4: Названия всех дорожек по отдельности
-        tracks_frame = ttk.LabelFrame(self, text="4. Дорожки внутри файла (двойной клик по строке — изменить название дорожки)", padding=8)
+
+        tracks_frame = ttk.LabelFrame(
+            self,
+            text="4. Дорожки внутри файла (выберите дорожку для правки в поле ниже)",
+            padding=8
+        )
         tracks_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
 
-        self.tracks_tree = ttk.Treeview(tracks_frame, columns=("idx", "tname"), show="headings", height=6)
+        tree_box = ttk.Frame(tracks_frame)
+        tree_box.pack(fill=tk.BOTH, expand=True)
+
+        self.tracks_tree = ttk.Treeview(tree_box, columns=("idx", "tname"), show="headings", height=6, selectmode="browse")
         self.tracks_tree.heading("idx", text="№ дорожки")
         self.tracks_tree.heading("tname", text="Название дорожки (track_name)")
-        self.tracks_tree.column("idx", width=90, stretch=False)
-        self.tracks_tree.column("tname", width=520, stretch=True)
+        self.tracks_tree.column("idx", width=95, stretch=False)
+        self.tracks_tree.column("tname", width=560, stretch=True)
 
-        t_scroll = ttk.Scrollbar(tracks_frame, orient=tk.VERTICAL, command=self.tracks_tree.yview)
+        t_scroll = ttk.Scrollbar(tree_box, orient=tk.VERTICAL, command=self.tracks_tree.yview)
         self.tracks_tree.configure(yscrollcommand=t_scroll.set)
         self.tracks_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         t_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        edit_bar = ttk.Frame(tracks_frame)
+        edit_bar.pack(fill=tk.X, pady=(8, 0))
+
+        self.selected_track_lbl = ttk.Label(edit_bar, text="Выберите дорожку:", width=18)
+        self.selected_track_lbl.pack(side=tk.LEFT)
+
+        self.track_edit_var = tk.StringVar()
+        self.track_edit_entry = ttk.Entry(edit_bar, textvariable=self.track_edit_var, font=("Segoe UI", 10))
+        self.track_edit_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        bind_standard_edit_menu(self.track_edit_entry)
 
         self.track_list = [dict(t) for t in meta.get("tracks", [])]
         if not self.track_list:
@@ -271,10 +330,20 @@ class FullMetaEditorDialog(tk.Toplevel):
         for t in self.track_list:
             self.tracks_tree.insert("", tk.END, iid=str(t["index"]), values=(f"Track {t['index']}", t["name"]))
 
-        self.tracks_tree.bind("<Double-1>", self._edit_single_track)
+        self._updating_entry = False
+        self.tracks_tree.bind("<<TreeviewSelect>>", self._on_track_select)
+        self.tracks_tree.bind("<Control-KeyPress>", self._on_tree_ctrl_key)
+        self.tracks_tree.bind("<Delete>", lambda e: self._delete_selected_track_text())
+        self.track_edit_var.trace_add("write", self._on_track_entry_changed)
         self.title_var.trace_add("write", self._sync_track0_from_title)
 
-        # Кнопки сохранения карточки
+        tree_menu = tk.Menu(self.tracks_tree, tearoff=0)
+        tree_menu.add_command(label="Вырезать", command=self._cut_selected_track_text)
+        tree_menu.add_command(label="Копировать", command=self._copy_selected_track_text)
+        tree_menu.add_command(label="Вставить", command=self._paste_to_selected_track)
+        tree_menu.add_command(label="Удалить", command=self._delete_selected_track_text)
+        self.tracks_tree.bind("<Button-3>", lambda e: self._show_tree_menu(e, tree_menu))
+
         bottom = ttk.Frame(self, padding=10)
         bottom.pack(fill=tk.X)
         ttk.Button(bottom, text="Отмена", command=self.destroy).pack(side=tk.RIGHT, padx=5)
@@ -285,36 +354,90 @@ class FullMetaEditorDialog(tk.Toplevel):
         title_entry.focus_set()
         parent.wait_window(self)
 
+    def _show_tree_menu(self, event, menu):
+        row = self.tracks_tree.identify_row(event.y)
+        if row:
+            self.tracks_tree.selection_set(row)
+            menu.tk_popup(event.x_root, event.y_root)
+
+    def _on_track_select(self, _):
+        sel = self.tracks_tree.selection()
+        self._updating_entry = True
+        if sel:
+            idx = int(sel[0])
+            self.selected_track_lbl.config(text=f"Track {idx}:")
+            self.track_edit_var.set(self.track_list[idx]["name"])
+        else:
+            self.selected_track_lbl.config(text="Выберите дорожку:")
+            self.track_edit_var.set("")
+        self._updating_entry = False
+
+    def _on_track_entry_changed(self, *_):
+        if self._updating_entry:
+            return
+        sel = self.tracks_tree.selection()
+        if not sel:
+            return
+        idx = int(sel[0])
+        new_val = self.track_edit_var.get()
+        self.track_list[idx]["name"] = new_val
+        self.tracks_tree.item(str(idx), values=(f"Track {idx}", new_val))
+        if idx == 0:
+            self.title_var.set(new_val)
+
     def _sync_track0_from_title(self, *_):
         new_t = self.title_var.get()
         if self.track_list:
             self.track_list[0]["name"] = new_t
             if self.tracks_tree.exists("0"):
                 self.tracks_tree.item("0", values=("Track 0", new_t))
+            sel = self.tracks_tree.selection()
+            if sel and sel[0] == "0" and not self._updating_entry:
+                self._updating_entry = True
+                self.track_edit_var.set(new_t)
+                self._updating_entry = False
+
+    def _on_tree_ctrl_key(self, event):
+        if event.keycode == 67:
+            self._copy_selected_track_text()
+            return "break"
+        elif event.keycode == 88:
+            self._cut_selected_track_text()
+            return "break"
+        elif event.keycode == 86:
+            self._paste_to_selected_track()
+            return "break"
+
+    def _copy_selected_track_text(self):
+        sel = self.tracks_tree.selection()
+        if sel:
+            idx = int(sel[0])
+            self.clipboard_clear()
+            self.clipboard_append(self.track_list[idx]["name"])
+
+    def _cut_selected_track_text(self):
+        self._copy_selected_track_text()
+        self._delete_selected_track_text()
+
+    def _paste_to_selected_track(self):
+        sel = self.tracks_tree.selection()
+        if sel:
+            try:
+                pasted = self.clipboard_get()
+                self.track_edit_var.set(pasted)
+            except tk.TclError:
+                pass
+
+    def _delete_selected_track_text(self):
+        sel = self.tracks_tree.selection()
+        if sel:
+            self.track_edit_var.set("")
 
     def _fill_from_filename(self):
         self.title_var.set(clean_filename_text(self.filename))
 
     def _clean_title(self):
         self.title_var.set(clean_title_string(self.title_var.get()))
-
-    def _edit_single_track(self, event):
-        iid = self.tracks_tree.identify_row(event.y)
-        if not iid:
-            return
-        idx = int(iid)
-        cur_val = self.track_list[idx]["name"]
-        new_val = simpledialog.askstring(
-            f"Track {idx}",
-            f"Введите название для дорожки #{idx}:",
-            initialvalue=cur_val,
-            parent=self
-        )
-        if new_val is not None:
-            self.track_list[idx]["name"] = new_val
-            self.tracks_tree.item(iid, values=(f"Track {idx}", new_val))
-            if idx == 0:
-                self.title_var.set(new_val)
 
     def _apply(self):
         self.result = {
@@ -324,6 +447,8 @@ class FullMetaEditorDialog(tk.Toplevel):
             "tracks": [t["name"] for t in self.track_list]
         }
         self.destroy()
+
+
 
 class MidiMetaEditorApp:
     def __init__(self, root: tk.Tk):
@@ -347,7 +472,6 @@ class MidiMetaEditorApp:
         top_frame.pack(fill=tk.X)
 
         ttk.Button(top_frame, text="📂 Открыть папку с MIDI", command=self.load_folder).pack(side=tk.LEFT, padx=5)
-
         ttk.Checkbutton(top_frame, text="Делать бэкап (.bak)", variable=self.backup_var).pack(side=tk.RIGHT, padx=5)
 
         enc_box = ttk.Combobox(
@@ -412,6 +536,7 @@ class MidiMetaEditorApp:
         self.status_label.pack(side=tk.LEFT)
 
         ttk.Button(bottom_frame, text="💾 Сохранить изменения в MIDI", command=self.save_all).pack(side=tk.RIGHT, padx=5)
+
     def _target_items(self):
         selected = self.tree.selection()
         return selected if selected else self.tree.get_children()
@@ -422,6 +547,7 @@ class MidiMetaEditorApp:
         vals[3] = self._display_text(new_raw_text)
         vals[4] = status_text
         self.tree.item(item_id, values=vals)
+
 
     def load_folder(self):
         folder = filedialog.askdirectory(title="Выберите папку с MIDI файлами")
