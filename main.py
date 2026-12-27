@@ -2,7 +2,7 @@ import os
 import re
 import shutil
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 import mido
 from charset_normalizer import from_bytes
@@ -20,47 +20,20 @@ TRANSLIT_MAP = {
     'Ъ': '', 'Ы': 'Y', 'Ь': '', 'Э': 'E', 'Ю': 'Yu', 'Я': 'Ya'
 }
 
-GENERIC_NAMES = {
-    "track 1", "track 01", "track01", "untitled", "noname", "no name",
-    "sequence", "song", "midi", "music", "new song", "by", "created by",
-    "неизв.автор", "неизв. автор", "unknown"
-}
-
-JUNK_TAG_PREFIXES = (
-    "@", "creator:", "soft", "converted with", "http://", "https://", "www."
-)
-
 def to_translit(text: str) -> str:
     return ''.join(TRANSLIT_MAP.get(ch, ch) for ch in text)
 
+def clean_title_string(text: str) -> str:
+    """Очищает название от мусора (*XG, (XG), [GS], номеров 01_, подчёркиваний)."""
+    cleaned = re.sub(r'[\(\[\{]\s*(xg|gs|gm|gm2|karaoke|kar|midi|mid|demo|psu)\s*[\)\]\}]', '', text, flags=re.IGNORECASE)
+    cleaned = re.sub(r'\*\s*(xg|gs|gm|gm2)\b', '', cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r'^\d{1,3}[\s._-]+', '', cleaned)
+    cleaned = cleaned.replace('_', ' ')
+    cleaned = re.sub(r'\s+', ' ', cleaned).strip(' -.*')
+    return cleaned if cleaned else text.strip()
+
 def clean_filename_text(filename: str) -> str:
-    """Очищает имя файла от тегов (XG), [GS], номеров треков и подчёркиваний."""
-    name = os.path.splitext(filename)[0]
-    name = re.sub(r'[\(\[\{]\s*(xg|gs|gm|gm2|karaoke|kar|midi|mid|demo|psu)\s*[\)\]\}]', '', name, flags=re.IGNORECASE)
-    name = re.sub(r'^\d{1,3}[\s._-]+', '', name)
-    name = name.replace('_', ' ')
-    name = re.sub(r'\s+', ' ', name).strip(' -.')
-    return name if name else os.path.splitext(filename)[0]
-
-def clean_tag_value(text: str) -> str:
-    """Очищает тег от рамок из символов '====' и лишних пробелов."""
-    cleaned = re.sub(r'[=\-*#_~]{3,}', ' ', text)
-    cleaned = " ".join(cleaned.split()).strip()
-    return cleaned
-
-def is_useful_tag(text: str) -> bool:
-    low = text.lower().strip()
-    if not low or len(low) < 2 or len(low) > 120:
-        return False
-    if low in GENERIC_NAMES:
-        return False
-    if any(low.startswith(p) for p in JUNK_TAG_PREFIXES):
-        return False
-    # Отсеиваем дубли слов вроде "неизв.автор неизв.автор"
-    parts = low.split()
-    if len(parts) == 2 and parts[0] == parts[1] and parts[0] in GENERIC_NAMES:
-        return False
-    return True
+    return clean_title_string(os.path.splitext(filename)[0])
 
 def extract_raw_bytes(mido_str: str) -> bytes:
     if not mido_str:
@@ -73,7 +46,6 @@ def extract_raw_bytes(mido_str: str) -> bytes:
 def smart_decode_bytes(raw: bytes) -> str:
     if not raw:
         return ""
-
     try:
         return raw.decode('utf-8')
     except UnicodeDecodeError:
@@ -98,38 +70,35 @@ def encode_for_mido(text: str, encoding: str = 'utf-8') -> str:
     except Exception:
         return text.encode('utf-8').decode('latin1')
 
-def analyze_midi(filepath: str) -> tuple[str, bytes, str, str]:
-    """Возвращает (название_трека, исходные_байты, формат_MIDI, доп_инфо_из_тегов)."""
+def read_midi_full_meta(filepath: str) -> dict:
+    """Читает все раздельные метаданные файла: главное название, copyright, text и список всех дорожек."""
     try:
         mid = mido.MidiFile(filepath, clip=True)
         smf_type = f"SMF {mid.type}"
         standards = set()
-        track_title = ""
-        raw_bytes = b""
-        extra_tags = []
+        main_title = ""
+        main_raw_bytes = b""
+        copyright_text = ""
+        comment_texts = []
+        tracks_info = []
 
-        for t_idx, track in enumerate(mid.tracks):
+        for idx, track in enumerate(mid.tracks):
+            t_name = ""
             for msg in track:
-                if msg.type == 'track_name' and msg.name.strip():
+                if msg.type == 'track_name':
                     rb = extract_raw_bytes(msg.name)
                     decoded = smart_decode_bytes(rb).strip()
-                    if t_idx == 0 and not track_title:
-                        track_title = decoded
-                        raw_bytes = rb
-                    elif not track_title and decoded.lower() not in GENERIC_NAMES:
-                        track_title = decoded
-                        raw_bytes = rb
-                    else:
-                        cleaned = clean_tag_value(decoded)
-                        if is_useful_tag(cleaned) and cleaned.lower() != track_title.lower() and cleaned not in extra_tags:
-                            extra_tags.append(cleaned)
-                elif msg.type in ('text', 'copyright'):
-                    text_val = getattr(msg, 'text', '').strip()
-                    if text_val:
-                        decoded_txt = smart_decode_bytes(extract_raw_bytes(text_val)).strip()
-                        cleaned = clean_tag_value(decoded_txt)
-                        if is_useful_tag(cleaned) and cleaned.lower() != track_title.lower() and cleaned not in extra_tags:
-                            extra_tags.append(cleaned)
+                    if not t_name:
+                        t_name = decoded
+                    if idx == 0 and not main_title:
+                        main_title = decoded
+                        main_raw_bytes = rb
+                elif msg.type == 'copyright' and not copyright_text:
+                    copyright_text = smart_decode_bytes(extract_raw_bytes(msg.text)).strip()
+                elif msg.type == 'text':
+                    txt = smart_decode_bytes(extract_raw_bytes(msg.text)).strip()
+                    if txt and not txt.startswith('@'):
+                        comment_texts.append(txt)
                 elif msg.type == 'sysex':
                     data = msg.data
                     if len(data) >= 4 and data[0] == 0x7E and data[2] == 0x09 and data[3] == 0x01:
@@ -141,13 +110,39 @@ def analyze_midi(filepath: str) -> tuple[str, bytes, str, str]:
                     elif len(data) >= 4 and data[0] == 0x43 and (data[1] & 0xF0) == 0x10 and data[2] == 0x4C:
                         standards.add("XG")
 
-        std_str = "/".join(sorted(standards)) if standards else "Standard"
-        extra_str = " | ".join(extra_tags[:2])
-        return track_title, raw_bytes, f"{smf_type} ({std_str})", extra_str
-    except Exception as e:
-        return f"[Ошибка: {e}]", b"", "Unknown", ""
+            tracks_info.append({"index": idx, "name": t_name})
 
-def set_midi_track_name(filepath: str, new_name: str, all_tracks: bool = False, backup: bool = True, encoding: str = 'utf-8'):
+        std_str = "/".join(sorted(standards)) if standards else "Standard"
+        return {
+            "ok": True,
+            "format": f"{smf_type} ({std_str})",
+            "title": main_title,
+            "raw_bytes": main_raw_bytes,
+            "copyright": copyright_text,
+            "text": "\n".join(comment_texts),
+            "tracks": tracks_info
+        }
+    except Exception as e:
+        return {
+            "ok": False,
+            "format": "Unknown",
+            "title": f"[Ошибка: {e}]",
+            "raw_bytes": b"",
+            "copyright": "",
+            "text": "",
+            "tracks": []
+        }
+
+def write_midi_full_meta(
+    filepath: str,
+    title: str,
+    copyright_text: str | None = None,
+    comment_text: str | None = None,
+    track_names: list[str] | None = None,
+    backup: bool = True,
+    encoding: str = 'utf-8'
+):
+    """Записывает раздельные метаданные обратно в MIDI-файл."""
     if backup:
         bak_path = filepath + ".bak"
         if not os.path.exists(bak_path):
@@ -157,62 +152,177 @@ def set_midi_track_name(filepath: str, new_name: str, all_tracks: bool = False, 
     if not mid.tracks:
         return
 
-    encoded_name = encode_for_mido(new_name, encoding)
-    target_tracks = mid.tracks if all_tracks else [mid.tracks[0]]
-    for track in target_tracks:
+    # 1. Обновляем имена дорожек (если передан полный список — пишем каждую, иначе только 0-ю)
+    if track_names is not None:
+        for idx, track in enumerate(mid.tracks):
+            if idx >= len(track_names):
+                break
+            new_tname = track_names[idx]
+            enc_tname = encode_for_mido(new_tname, encoding)
+            found = False
+            for msg in track:
+                if msg.type == 'track_name':
+                    msg.name = enc_tname
+                    found = True
+                    break
+            if not found and new_tname.strip():
+                track.insert(0, mido.MetaMessage('track_name', name=enc_tname, time=0))
+    else:
+        enc_title = encode_for_mido(title, encoding)
         found = False
-        for msg in track:
+        for msg in mid.tracks[0]:
             if msg.type == 'track_name':
-                msg.name = encoded_name
+                msg.name = enc_title
                 found = True
                 break
         if not found:
-            track.insert(0, mido.MetaMessage('track_name', name=encoded_name, time=0))
+            mid.tracks[0].insert(0, mido.MetaMessage('track_name', name=enc_title, time=0))
+
+    # 2. Обновляем Copyright (если редактировался в карточке файла)
+    if copyright_text is not None:
+        enc_copy = encode_for_mido(copyright_text, encoding)
+        found_copy = False
+        for track in mid.tracks:
+            for msg in track:
+                if msg.type == 'copyright':
+                    msg.text = enc_copy
+                    found_copy = True
+                    break
+            if found_copy:
+                break
+        if not found_copy and copyright_text.strip():
+            mid.tracks[0].insert(0, mido.MetaMessage('copyright', text=enc_copy, time=0))
+
+    # 3. Обновляем Text / Комментарий (если редактировался в карточке файла)
+    if comment_text is not None:
+        enc_comm = encode_for_mido(comment_text, encoding)
+        found_text = False
+        for track in mid.tracks:
+            for msg in track:
+                if msg.type == 'text' and not getattr(msg, 'text', '').startswith('@'):
+                    msg.text = enc_comm
+                    found_text = True
+                    break
+            if found_text:
+                break
+        if not found_text and comment_text.strip():
+            mid.tracks[0].insert(0, mido.MetaMessage('text', text=enc_comm, time=0))
 
     mid.save(filepath)
-class MultilineEditDialog(tk.Toplevel):
-    def __init__(self, parent, filename: str, initial_text: str):
+class FullMetaEditorDialog(tk.Toplevel):
+    """Окно раздельного редактирования всех полей одного MIDI-файла."""
+    def __init__(self, parent, filename: str, meta: dict):
         super().__init__(parent)
-        self.title(f"Редактирование: {filename}")
-        self.geometry("540x240")
+        self.title(f"Карточка метаданных: {filename}")
+        self.geometry("680x540")
         self.resizable(True, True)
+        self.filename = filename
         self.result = None
 
-        ttk.Label(self, text="Введите новое название (поддерживаются длинные и многострочные имена):").pack(
-            anchor=tk.W, padx=10, pady=(10, 5)
-        )
+        # Блок 1: Главное название (Track 0)
+        title_frame = ttk.LabelFrame(self, text="1. Название композиции (Track 0 — track_name)", padding=8)
+        title_frame.pack(fill=tk.X, padx=10, pady=(10, 5))
 
-        text_frame = ttk.Frame(self)
-        text_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
+        self.title_var = tk.StringVar(value=meta.get("title", ""))
+        title_entry = ttk.Entry(title_frame, textvariable=self.title_var, font=("Segoe UI", 10))
+        title_entry.pack(fill=tk.X, pady=(0, 5))
 
-        self.text_widget = tk.Text(text_frame, wrap=tk.WORD, height=6, font=("Segoe UI", 10))
-        self.text_widget.insert("1.0", initial_text)
-        self.text_widget.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        t_btns = ttk.Frame(title_frame)
+        t_btns.pack(fill=tk.X)
+        ttk.Button(t_btns, text="Взять из имени файла", command=self._fill_from_filename).pack(side=tk.LEFT, padx=(0, 5))
+        ttk.Button(t_btns, text="Очистить от тегов (*XG/GS)", command=self._clean_title).pack(side=tk.LEFT)
 
-        scroll = ttk.Scrollbar(text_frame, orient=tk.VERTICAL, command=self.text_widget.yview)
-        self.text_widget.configure(yscrollcommand=scroll.set)
-        scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        # Блок 2: Авторские права (Copyright)
+        copy_frame = ttk.LabelFrame(self, text="2. Авторские права / Издатель (copyright)", padding=8)
+        copy_frame.pack(fill=tk.X, padx=10, pady=5)
 
-        btn_frame = ttk.Frame(self)
-        btn_frame.pack(fill=tk.X, padx=10, pady=10)
+        self.copy_var = tk.StringVar(value=meta.get("copyright", ""))
+        ttk.Entry(copy_frame, textvariable=self.copy_var, font=("Segoe UI", 10)).pack(fill=tk.X)
 
-        ttk.Button(btn_frame, text="Очистить переносы (в одну строку)", command=self._flatten).pack(side=tk.LEFT)
-        ttk.Button(btn_frame, text="Отмена", command=self.destroy).pack(side=tk.RIGHT, padx=5)
-        ttk.Button(btn_frame, text="Применить", command=self._save).pack(side=tk.RIGHT)
+        # Блок 3: Текст / Примечания (Text)
+        text_frame = ttk.LabelFrame(self, text="3. Текст / Примечания внутри MIDI (text)", padding=8)
+        text_frame.pack(fill=tk.X, padx=10, pady=5)
+
+        self.text_widget = tk.Text(text_frame, wrap=tk.WORD, height=4, font=("Segoe UI", 9))
+        self.text_widget.insert("1.0", meta.get("text", ""))
+        self.text_widget.pack(fill=tk.X)
+
+        # Блок 4: Названия всех дорожек по отдельности
+        tracks_frame = ttk.LabelFrame(self, text="4. Дорожки внутри файла (двойной клик по строке — изменить название дорожки)", padding=8)
+        tracks_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
+
+        self.tracks_tree = ttk.Treeview(tracks_frame, columns=("idx", "tname"), show="headings", height=6)
+        self.tracks_tree.heading("idx", text="№ дорожки")
+        self.tracks_tree.heading("tname", text="Название дорожки (track_name)")
+        self.tracks_tree.column("idx", width=90, stretch=False)
+        self.tracks_tree.column("tname", width=520, stretch=True)
+
+        t_scroll = ttk.Scrollbar(tracks_frame, orient=tk.VERTICAL, command=self.tracks_tree.yview)
+        self.tracks_tree.configure(yscrollcommand=t_scroll.set)
+        self.tracks_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        t_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self.track_list = [dict(t) for t in meta.get("tracks", [])]
+        if not self.track_list:
+            self.track_list = [{"index": 0, "name": self.title_var.get()}]
+        else:
+            self.track_list[0]["name"] = self.title_var.get()
+
+        for t in self.track_list:
+            self.tracks_tree.insert("", tk.END, iid=str(t["index"]), values=(f"Track {t['index']}", t["name"]))
+
+        self.tracks_tree.bind("<Double-1>", self._edit_single_track)
+        self.title_var.trace_add("write", self._sync_track0_from_title)
+
+        # Кнопки сохранения карточки
+        bottom = ttk.Frame(self, padding=10)
+        bottom.pack(fill=tk.X)
+        ttk.Button(bottom, text="Отмена", command=self.destroy).pack(side=tk.RIGHT, padx=5)
+        ttk.Button(bottom, text="Применить к файлу", command=self._apply).pack(side=tk.RIGHT)
 
         self.transient(parent)
         self.grab_set()
-        self.text_widget.focus_set()
+        title_entry.focus_set()
         parent.wait_window(self)
 
-    def _flatten(self):
-        raw = self.text_widget.get("1.0", "end-1c")
-        single = " ".join(raw.split())
-        self.text_widget.delete("1.0", tk.END)
-        self.text_widget.insert("1.0", single)
+    def _sync_track0_from_title(self, *_):
+        new_t = self.title_var.get()
+        if self.track_list:
+            self.track_list[0]["name"] = new_t
+            if self.tracks_tree.exists("0"):
+                self.tracks_tree.item("0", values=("Track 0", new_t))
 
-    def _save(self):
-        self.result = self.text_widget.get("1.0", "end-1c")
+    def _fill_from_filename(self):
+        self.title_var.set(clean_filename_text(self.filename))
+
+    def _clean_title(self):
+        self.title_var.set(clean_title_string(self.title_var.get()))
+
+    def _edit_single_track(self, event):
+        iid = self.tracks_tree.identify_row(event.y)
+        if not iid:
+            return
+        idx = int(iid)
+        cur_val = self.track_list[idx]["name"]
+        new_val = simpledialog.askstring(
+            f"Track {idx}",
+            f"Введите название для дорожки #{idx}:",
+            initialvalue=cur_val,
+            parent=self
+        )
+        if new_val is not None:
+            self.track_list[idx]["name"] = new_val
+            self.tracks_tree.item(iid, values=(f"Track {idx}", new_val))
+            if idx == 0:
+                self.title_var.set(new_val)
+
+    def _apply(self):
+        self.result = {
+            "title": self.title_var.get(),
+            "copyright": self.copy_var.get(),
+            "text": self.text_widget.get("1.0", "end-1c"),
+            "tracks": [t["name"] for t in self.track_list]
+        }
         self.destroy()
 
 class MidiMetaEditorApp:
@@ -222,9 +332,8 @@ class MidiMetaEditorApp:
         self.root.geometry("1260x660")
 
         self.files_data = {}
-        self.raw_titles = {}
+        self.meta_store = {}
         self.backup_var = tk.BooleanVar(value=True)
-        self.all_tracks_var = tk.BooleanVar(value=False)
         self.save_encoding_var = tk.StringVar(value="utf-8")
 
         self._build_ui()
@@ -240,7 +349,6 @@ class MidiMetaEditorApp:
         ttk.Button(top_frame, text="📂 Открыть папку с MIDI", command=self.load_folder).pack(side=tk.LEFT, padx=5)
 
         ttk.Checkbutton(top_frame, text="Делать бэкап (.bak)", variable=self.backup_var).pack(side=tk.RIGHT, padx=5)
-        ttk.Checkbutton(top_frame, text="Писать во все дорожки", variable=self.all_tracks_var).pack(side=tk.RIGHT, padx=5)
 
         enc_box = ttk.Combobox(
             top_frame,
@@ -254,15 +362,14 @@ class MidiMetaEditorApp:
 
         actions_frame = ttk.LabelFrame(
             self.root,
-            text="Массовые действия (для выделенных строк, или для всех если ничего не выделено)",
+            text="Пакетные действия для названия композиции (двойной клик по строке — открыть все теги и дорожки файла)",
             padding=10
         )
         actions_frame.pack(fill=tk.X, padx=10, pady=5)
 
         ttk.Button(actions_frame, text="📄 Взять из имени файла", command=self.action_from_filename).pack(side=tk.LEFT, padx=4)
-        ttk.Button(actions_frame, text="🧹 Очистить имя файла", command=self.action_clean_filename).pack(side=tk.LEFT, padx=4)
+        ttk.Button(actions_frame, text="🧹 Почистить названия", command=self.action_clean_titles).pack(side=tk.LEFT, padx=4)
         ttk.Button(actions_frame, text="Empty → Имя файла", command=self.action_fill_empty).pack(side=tk.LEFT, padx=4)
-        ttk.Button(actions_frame, text="➕ Дописать из тегов (2-я строка)", command=self.action_append_extra_tags).pack(side=tk.LEFT, padx=4)
         ttk.Button(actions_frame, text="🔤 Принудительно CP1251", command=self.action_fix_encoding).pack(side=tk.LEFT, padx=4)
         ttk.Button(actions_frame, text="🌐 В транслит", command=self.action_translit).pack(side=tk.LEFT, padx=4)
         ttk.Button(actions_frame, text="↩️ Откатить", command=self.action_revert).pack(side=tk.RIGHT, padx=4)
@@ -274,15 +381,15 @@ class MidiMetaEditorApp:
         self.tree = ttk.Treeview(table_frame, columns=columns, show="headings", selectmode="extended")
         self.tree.heading("filename", text="Файл на диске")
         self.tree.heading("format", text="Формат")
-        self.tree.heading("current_title", text="Текущее название в MIDI")
-        self.tree.heading("new_title", text="Новое название (двойной клик)")
-        self.tree.heading("status", text="Статус")
+        self.tree.heading("current_title", text="Название в MIDI (Track 0)")
+        self.tree.heading("new_title", text="Новое название")
+        self.tree.heading("status", text="Статус / Доп. поля")
 
-        self.tree.column("filename", width=210, minwidth=120, stretch=False)
+        self.tree.column("filename", width=220, minwidth=120, stretch=False)
         self.tree.column("format", width=115, minwidth=95, stretch=False)
-        self.tree.column("current_title", width=270, minwidth=150, stretch=False)
-        self.tree.column("new_title", width=330, minwidth=180, stretch=False)
-        self.tree.column("status", width=240, minwidth=140, stretch=True)
+        self.tree.column("current_title", width=285, minwidth=150, stretch=False)
+        self.tree.column("new_title", width=310, minwidth=180, stretch=False)
+        self.tree.column("status", width=250, minwidth=140, stretch=True)
 
         v_scroll = ttk.Scrollbar(table_frame, orient=tk.VERTICAL, command=self.tree.yview)
         h_scroll = ttk.Scrollbar(table_frame, orient=tk.HORIZONTAL, command=self.tree.xview)
@@ -310,7 +417,7 @@ class MidiMetaEditorApp:
         return selected if selected else self.tree.get_children()
 
     def _update_row_new_title(self, item_id: str, new_raw_text: str, status_text: str):
-        self.raw_titles[item_id]["new"] = new_raw_text
+        self.meta_store[item_id]["new_title"] = new_raw_text
         vals = list(self.tree.item(item_id, "values"))
         vals[3] = self._display_text(new_raw_text)
         vals[4] = status_text
@@ -323,28 +430,37 @@ class MidiMetaEditorApp:
 
         self.tree.delete(*self.tree.get_children())
         self.files_data.clear()
-        self.raw_titles.clear()
+        self.meta_store.clear()
 
         count = 0
         for root_dir, _, files in os.walk(folder):
             for file in sorted(files):
                 if file.lower().endswith((".mid", ".midi")):
                     full_path = os.path.join(root_dir, file)
-                    current_title, raw_bytes, midi_format, extra_tags = analyze_midi(full_path)
-                    disp = self._display_text(current_title)
-                    status = "Загружен"
-                    if extra_tags:
-                        status = f"Доп. тег: {extra_tags[:28]}"
+                    meta = read_midi_full_meta(full_path)
+                    cur_title = meta["title"]
+                    disp = self._display_text(cur_title)
+
+                    info_parts = [f"дорожек: {len(meta['tracks'])}"]
+                    if meta["copyright"]:
+                        info_parts.append("©")
+                    if meta["text"]:
+                        info_parts.append("text")
+                    status = f"Загружен ({', '.join(info_parts)})"
+
                     item_id = self.tree.insert(
                         "", tk.END,
-                        values=(file, midi_format, disp, disp, status)
+                        values=(file, meta["format"], disp, disp, status)
                     )
                     self.files_data[item_id] = full_path
-                    self.raw_titles[item_id] = {
-                        "current": current_title,
-                        "new": current_title,
-                        "bytes": raw_bytes,
-                        "extra": extra_tags
+                    self.meta_store[item_id] = {
+                        "orig_title": cur_title,
+                        "new_title": cur_title,
+                        "raw_bytes": meta["raw_bytes"],
+                        "copyright": meta["copyright"],
+                        "text": meta["text"],
+                        "tracks": meta["tracks"],
+                        "edited_full": None
                     }
                     count += 1
 
@@ -355,85 +471,105 @@ class MidiMetaEditorApp:
         if not item_id:
             return
         vals = self.tree.item(item_id, "values")
-        current_raw = self.raw_titles[item_id]["new"]
-        dialog = MultilineEditDialog(self.root, vals[0], current_raw)
+        st = self.meta_store[item_id]
+
+        current_card_data = {
+            "title": st["new_title"],
+            "copyright": st["edited_full"]["copyright"] if st["edited_full"] else st["copyright"],
+            "text": st["edited_full"]["text"] if st["edited_full"] else st["text"],
+            "tracks": (
+                [{"index": i, "name": n} for i, n in enumerate(st["edited_full"]["tracks"])]
+                if st["edited_full"] else st["tracks"]
+            )
+        }
+
+        dialog = FullMetaEditorDialog(self.root, vals[0], current_card_data)
         if dialog.result is not None:
-            self._update_row_new_title(item_id, dialog.result, "Изменено вручную")
+            st["edited_full"] = dialog.result
+            self._update_row_new_title(item_id, dialog.result["title"], "Изменена карточка файла")
 
     def action_from_filename(self):
         for item_id in self._target_items():
             vals = self.tree.item(item_id, "values")
-            base_name = os.path.splitext(vals[0])[0]
+            base_name = clean_filename_text(vals[0])
             self._update_row_new_title(item_id, base_name, "Из имени файла")
 
-    def action_clean_filename(self):
+    def action_clean_titles(self):
         for item_id in self._target_items():
-            vals = self.tree.item(item_id, "values")
-            cleaned = clean_filename_text(vals[0])
-            self._update_row_new_title(item_id, cleaned, "Очищено из имени")
+            cur_new = self.meta_store[item_id]["new_title"]
+            if cur_new.strip():
+                cleaned = clean_title_string(cur_new)
+                if cleaned != cur_new:
+                    self._update_row_new_title(item_id, cleaned, "Очищено от тегов")
 
     def action_fill_empty(self):
         for item_id in self._target_items():
             vals = self.tree.item(item_id, "values")
-            raw_cur = self.raw_titles[item_id]["current"]
+            raw_cur = self.meta_store[item_id]["orig_title"]
             clean_current = raw_cur.strip(" \r\n\t-_.*#@!0123456789")
-            if not raw_cur.strip() or not clean_current or raw_cur.strip().lower() in GENERIC_NAMES:
+            if not raw_cur.strip() or not clean_current:
                 base_name = clean_filename_text(vals[0])
-                self._update_row_new_title(item_id, base_name, "Заполнено (было пусто)")
-
-    def action_append_extra_tags(self):
-        for item_id in self._target_items():
-            extra = self.raw_titles[item_id].get("extra", "")
-            if not extra:
-                continue
-            cur_new = self.raw_titles[item_id]["new"].strip()
-            if not cur_new or cur_new.lower() in GENERIC_NAMES:
-                self._update_row_new_title(item_id, extra, "Взято из тега")
-            elif extra.lower() not in cur_new.lower():
-                combined = f"{cur_new}\n{extra}"
-                self._update_row_new_title(item_id, combined, "+ Дописана 2-я строка")
+                self._update_row_new_title(item_id, base_name, "Заполнено из имени")
 
     def action_fix_encoding(self):
         for item_id in self._target_items():
-            raw_bytes = self.raw_titles[item_id].get("bytes", b"")
+            raw_bytes = self.meta_store[item_id].get("raw_bytes", b"")
             if raw_bytes:
                 fixed = raw_bytes.decode("cp1251", errors="replace")
-                if fixed != self.raw_titles[item_id]["new"]:
+                if fixed != self.meta_store[item_id]["new_title"]:
                     self._update_row_new_title(item_id, fixed, "Кодировка CP1251")
 
     def action_translit(self):
         for item_id in self._target_items():
-            raw_new = self.raw_titles[item_id]["new"]
+            raw_new = self.meta_store[item_id]["new_title"]
             trans = to_translit(raw_new)
             if trans != raw_new:
                 self._update_row_new_title(item_id, trans, "Транслит")
 
     def action_revert(self):
         for item_id in self._target_items():
-            orig = self.raw_titles[item_id]["current"]
-            if self.raw_titles[item_id]["new"] != orig:
-                self._update_row_new_title(item_id, orig, "Откат к исходному")
+            st = self.meta_store[item_id]
+            st["edited_full"] = None
+            orig = st["orig_title"]
+            self._update_row_new_title(item_id, orig, "Откат к исходному")
 
     def save_all(self):
         changed = 0
         errors = 0
         enc = self.save_encoding_var.get()
         for item_id in self.tree.get_children():
-            old_raw = self.raw_titles[item_id]["current"]
-            new_raw = self.raw_titles[item_id]["new"]
+            st = self.meta_store[item_id]
+            old_raw = st["orig_title"]
+            new_raw = st["new_title"]
+            full_edit = st["edited_full"]
             vals = list(self.tree.item(item_id, "values"))
 
-            if old_raw != new_raw:
+            if old_raw != new_raw or full_edit is not None:
                 try:
-                    set_midi_track_name(
-                        self.files_data[item_id],
-                        new_raw,
-                        all_tracks=self.all_tracks_var.get(),
-                        backup=self.backup_var.get(),
-                        encoding=enc
-                    )
-                    self.raw_titles[item_id]["current"] = new_raw
-                    self.raw_titles[item_id]["bytes"] = new_raw.encode(enc, errors='replace')
+                    if full_edit is not None:
+                        write_midi_full_meta(
+                            self.files_data[item_id],
+                            title=full_edit["title"],
+                            copyright_text=full_edit["copyright"],
+                            comment_text=full_edit["text"],
+                            track_names=full_edit["tracks"],
+                            backup=self.backup_var.get(),
+                            encoding=enc
+                        )
+                        st["copyright"] = full_edit["copyright"]
+                        st["text"] = full_edit["text"]
+                        st["tracks"] = [{"index": i, "name": n} for i, n in enumerate(full_edit["tracks"])]
+                        st["edited_full"] = None
+                    else:
+                        write_midi_full_meta(
+                            self.files_data[item_id],
+                            title=new_raw,
+                            backup=self.backup_var.get(),
+                            encoding=enc
+                        )
+
+                    st["orig_title"] = new_raw
+                    st["raw_bytes"] = new_raw.encode(enc, errors='replace')
                     vals[2] = self._display_text(new_raw)
                     vals[4] = f"💾 Сохранено ({enc})"
                     self.tree.item(item_id, values=vals)
