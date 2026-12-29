@@ -13,6 +13,65 @@ try:
 except ImportError:
     HAS_DND = False
 
+GM_INSTRUMENTS = [
+    "0: Acoustic Grand Piano", "1: Bright Acoustic Piano", "2: Electric Grand Piano",
+    "3: Honky-tonk Piano", "4: Electric Piano 1 (Rhodes)", "5: Electric Piano 2 (DX)",
+    "6: Harpsichord", "7: Clavi", "8: Celesta", "9: Glockenspiel",
+    "10: Music Box", "11: Vibraphone", "12: Marimba", "13: Xylophone",
+    "14: Tubular Bells", "15: Dulcimer", "16: Drawbar Organ", "17: Percussive Organ",
+    "18: Rock Organ", "19: Church Organ", "20: Reed Organ", "21: Accordion",
+    "22: Harmonica", "23: Tango Accordion", "24: Acoustic Guitar (nylon)",
+    "25: Acoustic Guitar (steel)", "26: Electric Guitar (jazz)", "27: Electric Guitar (clean)",
+    "28: Electric Guitar (muted)", "29: Overdriven Guitar", "30: Distortion Guitar",
+    "31: Guitar Harmonics", "32: Acoustic Bass", "33: Electric Bass (finger)",
+    "34: Electric Bass (pick)", "35: Fretless Bass", "36: Slap Bass 1",
+    "37: Slap Bass 2", "38: Synth Bass 1", "39: Synth Bass 2",
+    "40: Violin", "41: Viola", "42: Cello", "43: Contrabass",
+    "44: Tremolo Strings", "45: Pizzicato Strings", "46: Orchestral Harp",
+    "47: Timpani", "48: String Ensemble 1", "49: String Ensemble 2",
+    "50: SynthStrings 1", "51: SynthStrings 2", "52: Choir Aahs",
+    "53: Voice Oohs", "54: Synth Voice", "55: Orchestra Hit",
+    "56: Trumpet", "57: Trombone", "58: Tuba", "59: Muted Trumpet",
+    "60: French Horn", "61: Brass Section", "62: SynthBrass 1",
+    "63: SynthBrass 2", "64: Soprano Sax", "65: Alto Sax",
+    "66: Tenor Sax", "67: Baritone Sax", "68: Oboe", "69: English Horn",
+    "70: Bassoon", "71: Clarinet", "72: Piccolo", "73: Flute",
+    "74: Recorder", "75: Pan Flute", "76: Blown Bottle", "77: Shakuhachi",
+    "78: Whistle", "79: Ocarina", "80: Lead 1 (square)", "81: Lead 2 (sawtooth)",
+    "82: Lead 3 (calliope)", "83: Lead 4 (chiff)", "84: Lead 5 (charang)",
+    "85: Lead 6 (voice)", "86: Lead 7 (fifths)", "87: Lead 8 (bass + lead)",
+    "88: Pad 1 (new age)", "89: Pad 2 (warm)", "90: Pad 3 (polysynth)",
+    "91: Pad 4 (choir)", "92: Pad 5 (bowed)", "93: Pad 6 (metallic)",
+    "94: Pad 7 (halo)", "95: Pad 8 (sweep)", "96: FX 1 (rain)",
+    "97: FX 2 (soundtrack)", "98: FX 3 (crystal)", "99: FX 4 (atmosphere)",
+    "100: FX 5 (brightness)", "101: FX 6 (goblins)", "102: FX 7 (echoes)",
+    "103: FX 8 (sci-fi)", "104: Sitar", "105: Banjo", "106: Shamisen",
+    "107: Koto", "108: Kalimba", "109: Bag pipe", "110: Fiddle",
+    "111: Shanai", "112: Tinkle Bell", "113: Agogo", "114: Steel Drums",
+    "115: Woodblock", "116: Taiko Drum", "117: Melodic Tom", "118: Synth Drum",
+    "119: Reverse Cymbal", "120: Guitar Fret Noise", "121: Breath Noise",
+    "122: Seashore", "123: Bird Tweet", "124: Telephone Ring",
+    "125: Helicopter", "126: Applause", "127: Gunshot"
+]
+
+DRUM_KITS = {
+    0: "0: Standard Drum Kit",
+    8: "8: Room Drum Kit",
+    16: "16: Power Drum Kit",
+    24: "24: Electronic Drum Kit",
+    25: "25: TR-808 Drum Kit",
+    32: "32: Jazz Drum Kit",
+    40: "40: Brush Drum Kit",
+    48: "48: Orchestra Drum Kit",
+    56: "56: SFX Drum Kit"
+}
+
+NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+
+def midi_note_to_name(note: int) -> str:
+    octave = (note // 12) - 1
+    return f"{NOTE_NAMES[note % 12]}{octave}"
+
 TRANSLIT_MAP = {
     'а': 'a', 'б': 'b', 'в': 'v', 'г': 'g', 'д': 'd', 'е': 'e', 'ё': 'yo',
     'ж': 'zh', 'з': 'z', 'и': 'i', 'й': 'y', 'к': 'k', 'л': 'l', 'м': 'm',
@@ -48,6 +107,57 @@ def extract_raw_bytes(mido_str: str) -> bytes:
     except UnicodeEncodeError:
         return mido_str.encode('utf-8', errors='replace')
 
+def repair_mojibake_text(text: str, mode: str = "auto") -> str:
+    """Исправляет сломанную кириллицу (двойную перекодировку CP1251<->CP866, KOI8-R и т.д.)."""
+    if not text:
+        return text
+
+    # Частые «обломки» заглавных букв после пересохранения в старых DOS/Windows-редакторах
+    PATCH_MAP = {
+        "L.¦": "А.М",
+        "└.╠": "А.М",
+        "└.": "А.",
+    }
+
+    def fix_line(line: str) -> str:
+        s = line
+        for bad_pref, good_pref in PATCH_MAP.items():
+            if bad_pref in s:
+                s = s.replace(bad_pref, good_pref)
+
+        if mode == "cp866_to_cp1251":
+            try:
+                return s.encode("cp866", errors="ignore").decode("cp1251", errors="replace")
+            except Exception:
+                return s
+        elif mode == "cp1251_to_cp866":
+            try:
+                return s.encode("cp1251", errors="ignore").decode("cp866", errors="replace")
+            except Exception:
+                return s
+        elif mode == "koi8r_to_cp1251":
+            try:
+                return s.encode("koi8-r", errors="ignore").decode("cp1251", errors="replace")
+            except Exception:
+                return s
+
+        # Авто-режим: проверяем, нет ли в строке характерных «кракозябр» (рърЁхтшў и т.п.)
+        # Если в строке много букв Ё/ў/ъ/х/ш/щ подряд, пробуем прогнать через cp866 -> cp1251
+        weird_chars = sum(1 for ch in s if ch in "Ёў¦╠└┘┌┐└┴┬├─┼")
+        try:
+            cand = s.encode("cp866", errors="ignore").decode("cp1251", errors="ignore")
+            # Считаем обычные русские гласные/согласные в результате
+            good_ru = sum(1 for ch in cand if "а" <= ch.lower() <= "я" and ch not in "Ёўъ")
+            orig_ru = sum(1 for ch in s if "а" <= ch.lower() <= "я" and ch not in "Ёўъ")
+            if (weird_chars >= 1 and good_ru >= 3) or (good_ru > orig_ru + 2):
+                return cand
+        except Exception:
+            pass
+
+        return s
+
+    return "\n".join(fix_line(ln) for ln in text.splitlines())
+
 def smart_decode_bytes(raw: bytes) -> str:
     if not raw:
         return ""
@@ -59,13 +169,14 @@ def smart_decode_bytes(raw: bytes) -> str:
     cyr_bytes = sum(1 for b in raw if (0xC0 <= b <= 0xFF) or b in (0xA8, 0xB8))
     if cyr_bytes >= 2:
         try:
-            return raw.decode('cp1251')
+            decoded = raw.decode('cp1251')
+            return repair_mojibake_text(decoded, mode="auto")
         except UnicodeDecodeError:
             pass
 
     best = from_bytes(raw).best()
     if best is not None:
-        return str(best)
+        return repair_mojibake_text(str(best), mode="auto")
 
     return raw.decode('latin1', errors='replace')
 
@@ -132,11 +243,27 @@ def read_midi_full_meta(filepath: str) -> dict:
         copyright_text = ""
         comment_texts = []
         tracks_info = []
+        tempo_bpm = 120
+
+        channels = {
+            ch: {
+                "channel": ch,
+                "notes": 0,
+                "min_note": 128,
+                "max_note": -1,
+                "program": None,
+                "volume": None,
+                "pan": None
+            }
+            for ch in range(16)
+        }
 
         for idx, track in enumerate(mid.tracks):
             t_name = ""
             for msg in track:
-                if msg.type == 'track_name':
+                if msg.type == 'set_tempo' and tempo_bpm == 120:
+                    tempo_bpm = round(mido.tempo2bpm(msg.tempo))
+                elif msg.type == 'track_name':
                     rb = extract_raw_bytes(msg.name)
                     decoded = smart_decode_bytes(rb).strip()
                     if not t_name:
@@ -160,28 +287,54 @@ def read_midi_full_meta(filepath: str) -> dict:
                         standards.add("GS")
                     elif len(data) >= 4 and data[0] == 0x43 and (data[1] & 0xF0) == 0x10 and data[2] == 0x4C:
                         standards.add("XG")
+                elif hasattr(msg, 'channel'):
+                    ch = msg.channel
+                    if msg.type == 'note_on' and msg.velocity > 0:
+                        channels[ch]["notes"] += 1
+                        if msg.note < channels[ch]["min_note"]:
+                            channels[ch]["min_note"] = msg.note
+                        if msg.note > channels[ch]["max_note"]:
+                            channels[ch]["max_note"] = msg.note
+                    elif msg.type == 'program_change' and channels[ch]["program"] is None:
+                        channels[ch]["program"] = msg.program
+                    elif msg.type == 'control_change':
+                        if msg.control == 7 and channels[ch]["volume"] is None:
+                            channels[ch]["volume"] = msg.value
+                        elif msg.control == 10 and channels[ch]["pan"] is None:
+                            channels[ch]["pan"] = msg.value
 
             tracks_info.append({"index": idx, "name": t_name})
+
+        active_channels = [c for c in channels.values() if c["notes"] > 0 or c["program"] is not None]
+        missing_pc = sum(1 for c in active_channels if c["notes"] > 0 and c["program"] is None)
 
         std_str = "/".join(sorted(standards)) if standards else "Standard"
         return {
             "ok": True,
             "format": f"{smf_type} ({std_str})",
+            "smf_type": smf_type,
+            "tempo": tempo_bpm,
             "title": main_title,
             "raw_bytes": main_raw_bytes,
             "copyright": copyright_text,
             "text": "\n".join(comment_texts),
-            "tracks": tracks_info
+            "tracks": tracks_info,
+            "channels": active_channels,
+            "missing_pc": missing_pc
         }
     except Exception as e:
         return {
             "ok": False,
             "format": "Unknown",
+            "smf_type": "Unknown",
+            "tempo": 120,
             "title": f"[Ошибка: {e}]",
             "raw_bytes": b"",
             "copyright": "",
             "text": "",
-            "tracks": []
+            "tracks": [],
+            "channels": [],
+            "missing_pc": 0
         }
 
 def write_midi_full_meta(
@@ -190,6 +343,8 @@ def write_midi_full_meta(
     copyright_text: str | None = None,
     comment_text: str | None = None,
     track_names: list[str] | None = None,
+    channel_patches: dict[int, int] | None = None,
+    add_gm_reset: bool = False,
     backup: bool = True,
     encoding: str = 'utf-8'
 ):
@@ -255,19 +410,64 @@ def write_midi_full_meta(
         if not found_text and comment_text.strip():
             mid.tracks[0].insert(0, mido.MetaMessage('text', text=enc_comm, time=0))
 
+    if add_gm_reset:
+        has_reset = False
+        for track in mid.tracks:
+            for msg in track:
+                if msg.type == 'sysex':
+                    has_reset = True
+                    break
+            if has_reset:
+                break
+        if not has_reset:
+            mid.tracks[0].insert(0, mido.Message('sysex', data=(0x7E, 0x7F, 0x09, 0x01), time=0))
+
+    if channel_patches:
+        for ch, prog in channel_patches.items():
+            if prog is None:
+                continue
+            target_track = None
+            updated = False
+
+            for track in mid.tracks:
+                for msg in track:
+                    if hasattr(msg, 'channel') and msg.channel == ch:
+                        if target_track is None:
+                            target_track = track
+                        if msg.type == 'program_change':
+                            msg.program = prog
+                            updated = True
+                            break
+                if updated:
+                    break
+
+            if not updated:
+                if target_track is None:
+                    target_track = mid.tracks[0]
+                target_track.insert(0, mido.Message('program_change', channel=ch, program=prog, time=0))
+
     mid.save(filepath)
+
 
 class FullMetaEditorDialog(tk.Toplevel):
     def __init__(self, parent, filename: str, meta: dict):
         super().__init__(parent)
-        self.title(f"Карточка метаданных: {filename}")
-        self.geometry("720x580")
+        self.title(f"Инспектор MIDI (как в VanBasco): {filename}")
+        self.geometry("820x700")
         self.resizable(True, True)
         self.filename = filename
         self.result = None
 
+        info_bar = ttk.Frame(self, padding=(10, 8, 10, 0))
+        info_bar.pack(fill=tk.X)
+        ttk.Label(
+            info_bar,
+            text=f"Файл: {filename}   |   Структура: {meta.get('format', '')}   |   Темп: ~{meta.get('tempo', 120)} BPM",
+            font=("Segoe UI", 9, "bold")
+        ).pack(side=tk.LEFT)
+
         title_frame = ttk.LabelFrame(self, text="1. Название композиции (Track 0 — track_name)", padding=8)
-        title_frame.pack(fill=tk.X, padx=10, pady=(10, 5))
+        title_frame.pack(fill=tk.X, padx=10, pady=(8, 4))
 
         self.title_var = tk.StringVar(value=meta.get("title", ""))
         title_entry = ttk.Entry(title_frame, textvariable=self.title_var, font=("Segoe UI", 10))
@@ -277,46 +477,113 @@ class FullMetaEditorDialog(tk.Toplevel):
         t_btns = ttk.Frame(title_frame)
         t_btns.pack(fill=tk.X)
         ttk.Button(t_btns, text="Взять из имени файла", command=self._fill_from_filename).pack(side=tk.LEFT, padx=(0, 5))
-        ttk.Button(t_btns, text="Очистить от тегов (*XG/GS)", command=self._clean_title).pack(side=tk.LEFT)
+        ttk.Button(t_btns, text="Очистить от тегов (*XG/GS)", command=self._clean_title).pack(side=tk.LEFT, padx=(0, 5))
+        ttk.Button(t_btns, text="🔤 Починить кодировку всех полей", command=self._fix_all_card_mojibake).pack(side=tk.RIGHT)
 
-        copy_frame = ttk.LabelFrame(self, text="2. Авторские права / Издатель (copyright)", padding=8)
-        copy_frame.pack(fill=tk.X, padx=10, pady=5)
+        meta_row = ttk.Frame(self)
+        meta_row.pack(fill=tk.X, padx=10, pady=4)
 
+        copy_frame = ttk.LabelFrame(meta_row, text="2. Автор / Издатель (copyright)", padding=8)
+        copy_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 5))
         self.copy_var = tk.StringVar(value=meta.get("copyright", ""))
         copy_entry = ttk.Entry(copy_frame, textvariable=self.copy_var, font=("Segoe UI", 10))
         copy_entry.pack(fill=tk.X)
         bind_standard_edit_menu(copy_entry)
 
-        text_frame = ttk.LabelFrame(self, text="3. Текст / Примечания внутри MIDI (text)", padding=8)
-        text_frame.pack(fill=tk.X, padx=10, pady=5)
-
-        self.text_widget = tk.Text(text_frame, wrap=tk.WORD, height=3, font=("Segoe UI", 9))
+        text_frame = ttk.LabelFrame(meta_row, text="3. Примечания / Текст (text)", padding=8)
+        text_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(5, 0))
+        self.text_widget = tk.Text(text_frame, wrap=tk.WORD, height=2, font=("Segoe UI", 9))
         self.text_widget.insert("1.0", meta.get("text", ""))
         self.text_widget.pack(fill=tk.X)
         bind_standard_edit_menu(self.text_widget)
 
-        tracks_frame = ttk.LabelFrame(
-            self,
-            text="4. Дорожки внутри файла (выберите дорожку для правки в поле ниже)",
-            padding=8
-        )
-        tracks_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
+        notebook = ttk.Notebook(self)
+        notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=6)
 
-        tree_box = ttk.Frame(tracks_frame)
+        # --- ВКЛАДКА 1: 16 MIDI-КАНАЛОВ ---
+        ch_tab = ttk.Frame(notebook, padding=8)
+        notebook.add(ch_tab, text="🎹 16 MIDI-каналов и Инструменты (VanBasco-вид)")
+
+        ch_tree_box = ttk.Frame(ch_tab)
+        ch_tree_box.pack(fill=tk.BOTH, expand=True)
+
+        self.ch_tree = ttk.Treeview(
+            ch_tree_box,
+            columns=("ch", "notes", "range", "inst", "vol_pan"),
+            show="headings",
+            height=8,
+            selectmode="browse"
+        )
+        self.ch_tree.heading("ch", text="Канал")
+        self.ch_tree.heading("notes", text="Нот")
+        self.ch_tree.heading("range", text="Диапазон")
+        self.ch_tree.heading("inst", text="Инструмент (Program Change)")
+        self.ch_tree.heading("vol_pan", text="Vol / Pan")
+
+        self.ch_tree.column("ch", width=110, stretch=False)
+        self.ch_tree.column("notes", width=65, stretch=False)
+        self.ch_tree.column("range", width=105, stretch=False)
+        self.ch_tree.column("inst", width=360, stretch=True)
+        self.ch_tree.column("vol_pan", width=110, stretch=False)
+
+        ch_scroll = ttk.Scrollbar(ch_tree_box, orient=tk.VERTICAL, command=self.ch_tree.yview)
+        self.ch_tree.configure(yscrollcommand=ch_scroll.set)
+        self.ch_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        ch_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        ch_edit_bar = ttk.Frame(ch_tab)
+        ch_edit_bar.pack(fill=tk.X, pady=(8, 0))
+
+        self.sel_ch_lbl = ttk.Label(ch_edit_bar, text="Выберите канал:", width=18)
+        self.sel_ch_lbl.pack(side=tk.LEFT)
+
+        self.inst_combo_var = tk.StringVar()
+        self.inst_combo = ttk.Combobox(
+            ch_edit_bar,
+            textvariable=self.inst_combo_var,
+            values=["[Не задан — пианино по умолчанию]"] + GM_INSTRUMENTS,
+            state="readonly",
+            width=45
+        )
+        self.inst_combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        self.inst_combo.bind("<<ComboboxSelected>>", self._on_inst_selected)
+
+        ttk.Button(
+            ch_edit_bar,
+            text="Заполнить пустые → Piano (0)",
+            command=self._fill_missing_programs
+        ).pack(side=tk.RIGHT)
+
+        self.channels_data = [dict(c) for c in meta.get("channels", [])]
+        for c in self.channels_data:
+            ch = c["channel"]
+            ch_label = f"Ch {ch + 1} (Ударные)" if ch == 9 else f"Ch {ch + 1}"
+            rng = f"{midi_note_to_name(c['min_note'])} – {midi_note_to_name(c['max_note'])}" if c["notes"] > 0 else "—"
+            inst_str = self._format_program(ch, c["program"])
+            vp_str = f"{c['volume'] if c['volume'] is not None else '—'} / {c['pan'] if c['pan'] is not None else '—'}"
+            self.ch_tree.insert("", tk.END, iid=str(ch), values=(ch_label, c["notes"], rng, inst_str, vp_str))
+
+        self.ch_tree.bind("<<TreeviewSelect>>", self._on_ch_select)
+
+        # --- ВКЛАДКА 2: ДОРОЖКИ ФАЙЛА (SMF) ---
+        tr_tab = ttk.Frame(notebook, padding=8)
+        notebook.add(tr_tab, text="📑 Дорожки контейнера (Track 0..N)")
+
+        tree_box = ttk.Frame(tr_tab)
         tree_box.pack(fill=tk.BOTH, expand=True)
 
-        self.tracks_tree = ttk.Treeview(tree_box, columns=("idx", "tname"), show="headings", height=6, selectmode="browse")
+        self.tracks_tree = ttk.Treeview(tree_box, columns=("idx", "tname"), show="headings", height=7, selectmode="browse")
         self.tracks_tree.heading("idx", text="№ дорожки")
         self.tracks_tree.heading("tname", text="Название дорожки (track_name)")
-        self.tracks_tree.column("idx", width=95, stretch=False)
-        self.tracks_tree.column("tname", width=560, stretch=True)
+        self.tracks_tree.column("idx", width=100, stretch=False)
+        self.tracks_tree.column("tname", width=620, stretch=True)
 
         t_scroll = ttk.Scrollbar(tree_box, orient=tk.VERTICAL, command=self.tracks_tree.yview)
         self.tracks_tree.configure(yscrollcommand=t_scroll.set)
         self.tracks_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         t_scroll.pack(side=tk.RIGHT, fill=tk.Y)
 
-        edit_bar = ttk.Frame(tracks_frame)
+        edit_bar = ttk.Frame(tr_tab)
         edit_bar.pack(fill=tk.X, pady=(8, 0))
 
         self.selected_track_lbl = ttk.Label(edit_bar, text="Выберите дорожку:", width=18)
@@ -338,20 +605,19 @@ class FullMetaEditorDialog(tk.Toplevel):
 
         self._updating_entry = False
         self.tracks_tree.bind("<<TreeviewSelect>>", self._on_track_select)
-        self.tracks_tree.bind("<Control-KeyPress>", self._on_tree_ctrl_key)
-        self.tracks_tree.bind("<Delete>", lambda e: self._delete_selected_track_text())
         self.track_edit_var.trace_add("write", self._on_track_entry_changed)
         self.title_var.trace_add("write", self._sync_track0_from_title)
 
-        tree_menu = tk.Menu(self.tracks_tree, tearoff=0)
-        tree_menu.add_command(label="Вырезать", command=self._cut_selected_track_text)
-        tree_menu.add_command(label="Копировать", command=self._copy_selected_track_text)
-        tree_menu.add_command(label="Вставить", command=self._paste_to_selected_track)
-        tree_menu.add_command(label="Удалить", command=self._delete_selected_track_text)
-        self.tracks_tree.bind("<Button-3>", lambda e: self._show_tree_menu(e, tree_menu))
-
         bottom = ttk.Frame(self, padding=10)
         bottom.pack(fill=tk.X)
+
+        self.gm_reset_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            bottom,
+            text="Добавить GM System On (если в файле нет SysEx сброса)",
+            variable=self.gm_reset_var
+        ).pack(side=tk.LEFT)
+
         ttk.Button(bottom, text="Отмена", command=self.destroy).pack(side=tk.RIGHT, padx=5)
         ttk.Button(bottom, text="Применить к файлу", command=self._apply).pack(side=tk.RIGHT)
 
@@ -360,11 +626,69 @@ class FullMetaEditorDialog(tk.Toplevel):
         title_entry.focus_set()
         parent.wait_window(self)
 
-    def _show_tree_menu(self, event, menu):
-        row = self.tracks_tree.identify_row(event.y)
-        if row:
-            self.tracks_tree.selection_set(row)
-            menu.tk_popup(event.x_root, event.y_root)
+    def _fix_all_card_mojibake(self):
+        self.title_var.set(repair_mojibake_text(self.title_var.get(), mode="cp866_to_cp1251"))
+        self.copy_var.set(repair_mojibake_text(self.copy_var.get(), mode="cp866_to_cp1251"))
+        cur_txt = self.text_widget.get("1.0", "end-1c")
+        self.text_widget.delete("1.0", "end")
+        self.text_widget.insert("1.0", repair_mojibake_text(cur_txt, mode="cp866_to_cp1251"))
+        for t in self.track_list:
+            t["name"] = repair_mojibake_text(t["name"], mode="cp866_to_cp1251")
+            if self.tracks_tree.exists(str(t["index"])):
+                self.tracks_tree.item(str(t["index"]), values=(f"Track {t['index']}", t["name"]))
+
+    @staticmethod
+    def _format_program(ch: int, prog: int | None) -> str:
+        if prog is None:
+            return "[Не задан — играет Piano (0)]"
+        if ch == 9:
+            return DRUM_KITS.get(prog, f"{prog}: Drum Kit")
+        return GM_INSTRUMENTS[prog] if 0 <= prog < 128 else str(prog)
+
+    def _on_ch_select(self, _):
+        sel = self.ch_tree.selection()
+        if not sel:
+            return
+        ch = int(sel[0])
+        self.sel_ch_lbl.config(text=f"Канал {ch + 1}:")
+        c_item = next((c for c in self.channels_data if c["channel"] == ch), None)
+        if c_item:
+            if ch == 9:
+                self.inst_combo.config(values=["[Не задан — Standard Kit 0]"] + list(DRUM_KITS.values()))
+            else:
+                self.inst_combo.config(values=["[Не задан — пианино по умолчанию]"] + GM_INSTRUMENTS)
+            if c_item["program"] is None:
+                self.inst_combo.current(0)
+            else:
+                self.inst_combo_var.set(self._format_program(ch, c_item["program"]))
+
+    def _on_inst_selected(self, _):
+        sel = self.ch_tree.selection()
+        if not sel:
+            return
+        ch = int(sel[0])
+        val = self.inst_combo_var.get()
+        c_item = next((c for c in self.channels_data if c["channel"] == ch), None)
+        if not c_item:
+            return
+        if val.startswith("[Не задан"):
+            c_item["program"] = None
+        else:
+            prog_num = int(val.split(":")[0])
+            c_item["program"] = prog_num
+        vals = list(self.ch_tree.item(str(ch), "values"))
+        vals[3] = self._format_program(ch, c_item["program"])
+        self.ch_tree.item(str(ch), values=vals)
+
+    def _fill_missing_programs(self):
+        for c in self.channels_data:
+            if c["program"] is None:
+                c["program"] = 0
+                ch = c["channel"]
+                vals = list(self.ch_tree.item(str(ch), "values"))
+                vals[3] = self._format_program(ch, 0)
+                self.ch_tree.item(str(ch), values=vals)
+        self._on_ch_select(None)
 
     def _on_track_select(self, _):
         sel = self.tracks_tree.selection()
@@ -403,42 +727,6 @@ class FullMetaEditorDialog(tk.Toplevel):
                 self.track_edit_var.set(new_t)
                 self._updating_entry = False
 
-    def _on_tree_ctrl_key(self, event):
-        if event.keycode == 67:
-            self._copy_selected_track_text()
-            return "break"
-        elif event.keycode == 88:
-            self._cut_selected_track_text()
-            return "break"
-        elif event.keycode == 86:
-            self._paste_to_selected_track()
-            return "break"
-
-    def _copy_selected_track_text(self):
-        sel = self.tracks_tree.selection()
-        if sel:
-            idx = int(sel[0])
-            self.clipboard_clear()
-            self.clipboard_append(self.track_list[idx]["name"])
-
-    def _cut_selected_track_text(self):
-        self._copy_selected_track_text()
-        self._delete_selected_track_text()
-
-    def _paste_to_selected_track(self):
-        sel = self.tracks_tree.selection()
-        if sel:
-            try:
-                pasted = self.clipboard_get()
-                self.track_edit_var.set(pasted)
-            except tk.TclError:
-                pass
-
-    def _delete_selected_track_text(self):
-        sel = self.tracks_tree.selection()
-        if sel:
-            self.track_edit_var.set("")
-
     def _fill_from_filename(self):
         self.title_var.set(clean_filename_text(self.filename))
 
@@ -446,13 +734,18 @@ class FullMetaEditorDialog(tk.Toplevel):
         self.title_var.set(clean_title_string(self.title_var.get()))
 
     def _apply(self):
+        ch_patches = {c["channel"]: c["program"] for c in self.channels_data if c["program"] is not None}
         self.result = {
             "title": self.title_var.get(),
             "copyright": self.copy_var.get(),
             "text": self.text_widget.get("1.0", "end-1c"),
-            "tracks": [t["name"] for t in self.track_list]
+            "tracks": [t["name"] for t in self.track_list],
+            "channels": self.channels_data,
+            "channel_patches": ch_patches,
+            "add_gm_reset": self.gm_reset_var.get()
         }
         self.destroy()
+
 
 class MidiMetaEditorApp:
     MAX_WARN_FILES = 1000
@@ -460,7 +753,7 @@ class MidiMetaEditorApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("MIDI Meta Editor (Open Source)")
-        self.root.geometry("1260x660")
+        self.root.geometry("1280x660")
 
         self.files_data = {}
         self.loaded_paths = set()
@@ -497,17 +790,18 @@ class MidiMetaEditorApp:
 
         actions_frame = ttk.LabelFrame(
             self.root,
-            text="Пакетные действия для названия композиции (двойной клик по строке — открыть все теги и дорожки файла)",
+            text="Пакетные действия (двойной клик по строке — открыть инспектор каналов, инструментов и тегов)",
             padding=10
         )
         actions_frame.pack(fill=tk.X, padx=10, pady=5)
 
-        ttk.Button(actions_frame, text="📄 Взять из имени файла", command=self.action_from_filename).pack(side=tk.LEFT, padx=4)
-        ttk.Button(actions_frame, text="🧹 Почистить названия", command=self.action_clean_titles).pack(side=tk.LEFT, padx=4)
-        ttk.Button(actions_frame, text="Empty → Имя файла", command=self.action_fill_empty).pack(side=tk.LEFT, padx=4)
-        ttk.Button(actions_frame, text="🔤 Принудительно CP1251", command=self.action_fix_encoding).pack(side=tk.LEFT, padx=4)
-        ttk.Button(actions_frame, text="🌐 В транслит", command=self.action_translit).pack(side=tk.LEFT, padx=4)
-        ttk.Button(actions_frame, text="↩️ Откатить", command=self.action_revert).pack(side=tk.RIGHT, padx=4)
+        ttk.Button(actions_frame, text="📄 Взять из имени файла", command=self.action_from_filename).pack(side=tk.LEFT, padx=3)
+        ttk.Button(actions_frame, text="🧹 Почистить названия", command=self.action_clean_titles).pack(side=tk.LEFT, padx=3)
+        ttk.Button(actions_frame, text="Empty → Имя файла", command=self.action_fill_empty).pack(side=tk.LEFT, padx=3)
+        ttk.Button(actions_frame, text="🔤 Починить кракозябры", command=self.action_fix_encoding).pack(side=tk.LEFT, padx=3)
+        ttk.Button(actions_frame, text="🌐 В транслит", command=self.action_translit).pack(side=tk.LEFT, padx=3)
+        ttk.Button(actions_frame, text="🛠 Привести к стандарту", command=self.action_standardize).pack(side=tk.LEFT, padx=3)
+        ttk.Button(actions_frame, text="↩️ Откатить", command=self.action_revert).pack(side=tk.RIGHT, padx=3)
 
         table_frame = ttk.Frame(self.root, padding=10)
         table_frame.pack(fill=tk.BOTH, expand=True)
@@ -518,13 +812,13 @@ class MidiMetaEditorApp:
         self.tree.heading("format", text="Формат")
         self.tree.heading("current_title", text="Название в MIDI (Track 0)")
         self.tree.heading("new_title", text="Новое название")
-        self.tree.heading("status", text="Статус / Доп. поля")
+        self.tree.heading("status", text="Статус / Каналы")
 
-        self.tree.column("filename", width=220, minwidth=120, stretch=False)
+        self.tree.column("filename", width=210, minwidth=120, stretch=False)
         self.tree.column("format", width=115, minwidth=95, stretch=False)
-        self.tree.column("current_title", width=285, minwidth=150, stretch=False)
-        self.tree.column("new_title", width=310, minwidth=180, stretch=False)
-        self.tree.column("status", width=250, minwidth=140, stretch=True)
+        self.tree.column("current_title", width=275, minwidth=150, stretch=False)
+        self.tree.column("new_title", width=295, minwidth=180, stretch=False)
+        self.tree.column("status", width=290, minwidth=160, stretch=True)
 
         v_scroll = ttk.Scrollbar(table_frame, orient=tk.VERTICAL, command=self.tree.yview)
         h_scroll = ttk.Scrollbar(table_frame, orient=tk.HORIZONTAL, command=self.tree.xview)
@@ -649,12 +943,12 @@ class MidiMetaEditorApp:
             disp = self._display_text(cur_title)
             filename = os.path.basename(full_path)
 
-            info_parts = [f"дорожек: {len(meta['tracks'])}"]
+            info_parts = [f"каналов: {len(meta['channels'])}"]
+            if meta["missing_pc"] > 0:
+                info_parts.append(f"без патча: {meta['missing_pc']}")
             if meta["copyright"]:
                 info_parts.append("©")
-            if meta["text"]:
-                info_parts.append("text")
-            status = f"Загружен ({', '.join(info_parts)})"
+            status = f"{', '.join(info_parts)}"
 
             item_id = self.tree.insert(
                 "", tk.END,
@@ -666,9 +960,12 @@ class MidiMetaEditorApp:
                 "orig_title": cur_title,
                 "new_title": cur_title,
                 "raw_bytes": meta["raw_bytes"],
+                "format": meta["format"],
+                "tempo": meta["tempo"],
                 "copyright": meta["copyright"],
                 "text": meta["text"],
                 "tracks": meta["tracks"],
+                "channels": meta["channels"],
                 "edited_full": None
             }
             added += 1
@@ -688,18 +985,21 @@ class MidiMetaEditorApp:
 
         current_card_data = {
             "title": st["new_title"],
+            "format": st["format"],
+            "tempo": st["tempo"],
             "copyright": st["edited_full"]["copyright"] if st["edited_full"] else st["copyright"],
             "text": st["edited_full"]["text"] if st["edited_full"] else st["text"],
             "tracks": (
                 [{"index": i, "name": n} for i, n in enumerate(st["edited_full"]["tracks"])]
                 if st["edited_full"] else st["tracks"]
-            )
+            ),
+            "channels": st["edited_full"]["channels"] if st["edited_full"] else st["channels"]
         }
 
         dialog = FullMetaEditorDialog(self.root, vals[0], current_card_data)
         if dialog.result is not None:
             st["edited_full"] = dialog.result
-            self._update_row_new_title(item_id, dialog.result["title"], "Изменена карточка файла")
+            self._update_row_new_title(item_id, dialog.result["title"], "Изменена карточка / каналы")
 
     def action_from_filename(self):
         for item_id in self._target_items():
@@ -726,11 +1026,29 @@ class MidiMetaEditorApp:
 
     def action_fix_encoding(self):
         for item_id in self._target_items():
-            raw_bytes = self.meta_store[item_id].get("raw_bytes", b"")
-            if raw_bytes:
-                fixed = raw_bytes.decode("cp1251", errors="replace")
-                if fixed != self.meta_store[item_id]["new_title"]:
-                    self._update_row_new_title(item_id, fixed, "Кодировка CP1251")
+            st = self.meta_store[item_id]
+            cur_new = st["new_title"]
+            fixed = repair_mojibake_text(cur_new, mode="auto")
+            if fixed == cur_new:
+                fixed = repair_mojibake_text(cur_new, mode="cp866_to_cp1251")
+            if fixed == cur_new and st.get("raw_bytes"):
+                fixed = st["raw_bytes"].decode("cp1251", errors="replace")
+
+            fixed_copy = repair_mojibake_text(st["copyright"], mode="auto")
+            fixed_text = repair_mojibake_text(st["text"], mode="auto")
+            fixed_tracks = [repair_mojibake_text(t["name"], mode="auto") for t in st["tracks"]]
+
+            if fixed != cur_new or fixed_copy != st["copyright"] or fixed_text != st["text"]:
+                st["edited_full"] = {
+                    "title": fixed,
+                    "copyright": fixed_copy,
+                    "text": fixed_text,
+                    "tracks": fixed_tracks,
+                    "channels": st["channels"],
+                    "channel_patches": None,
+                    "add_gm_reset": False
+                }
+                self._update_row_new_title(item_id, fixed, "Исправлена кодировка")
 
     def action_translit(self):
         for item_id in self._target_items():
@@ -738,6 +1056,36 @@ class MidiMetaEditorApp:
             trans = to_translit(raw_new)
             if trans != raw_new:
                 self._update_row_new_title(item_id, trans, "Транслит")
+
+    def action_standardize(self):
+        for item_id in self._target_items():
+            vals = self.tree.item(item_id, "values")
+            st = self.meta_store[item_id]
+
+            title = repair_mojibake_text(st["new_title"].strip(), mode="auto")
+            clean_check = title.strip(" \r\n\t-_.*#@!0123456789")
+            if not title or not clean_check:
+                title = clean_filename_text(vals[0])
+            else:
+                title = clean_title_string(title)
+
+            updated_channels = [dict(c) for c in st["channels"]]
+            ch_patches = {}
+            for c in updated_channels:
+                if c["program"] is None:
+                    c["program"] = 0
+                ch_patches[c["channel"]] = c["program"]
+
+            st["edited_full"] = {
+                "title": title,
+                "copyright": repair_mojibake_text(st["copyright"], mode="auto") if st["copyright"] else "MIDI.ru Archive",
+                "text": repair_mojibake_text(st["text"], mode="auto"),
+                "tracks": [repair_mojibake_text(t["name"], mode="auto") for t in st["tracks"]],
+                "channels": updated_channels,
+                "channel_patches": ch_patches,
+                "add_gm_reset": True
+            }
+            self._update_row_new_title(item_id, title, "🛠 Готов к стандартизации")
 
     def action_revert(self):
         for item_id in self._target_items():
@@ -766,12 +1114,15 @@ class MidiMetaEditorApp:
                             copyright_text=full_edit["copyright"],
                             comment_text=full_edit["text"],
                             track_names=full_edit["tracks"],
+                            channel_patches=full_edit.get("channel_patches"),
+                            add_gm_reset=full_edit.get("add_gm_reset", False),
                             backup=self.backup_var.get(),
                             encoding=enc
                         )
                         st["copyright"] = full_edit["copyright"]
                         st["text"] = full_edit["text"]
                         st["tracks"] = [{"index": i, "name": n} for i, n in enumerate(full_edit["tracks"])]
+                        st["channels"] = full_edit["channels"]
                         st["edited_full"] = None
                     else:
                         write_midi_full_meta(
@@ -794,6 +1145,7 @@ class MidiMetaEditorApp:
 
         messagebox.showinfo("Готово", f"Обновлено файлов: {changed}\nОшибок: {errors}")
         self.status_label.config(text=f"Сохранено файлов: {changed}")
+
 
 if __name__ == "__main__":
     root = TkinterDnD.Tk() if HAS_DND else tk.Tk()
