@@ -28,7 +28,7 @@ jobs:
           pip install -r requirements.txt pyinstaller
 
       - name: Build application
-        run: pyinstaller --noconfirm --onedir --windowed --name "MidiMetaEditor" main.py
+        run: pyinstaller --noconfirm --onedir --windowed --collect-all tkinterdnd2 --name "MidiMetaEditor" main.py
 
       - name: Package into ZIP
         run: |
