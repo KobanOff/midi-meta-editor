@@ -547,7 +547,7 @@ class FullMetaEditorDialog(tk.Toplevel):
 
     def __init__(self, parent, filepath: str, filename: str, meta: dict):
         super().__init__(parent)
-        self.title(f"Инспектор MIDI (как в VanBasco): {filename}")
+        self.title(f"Инспектор MIDI: {filename}")
         self.geometry("880x740")
         self.resizable(True, True)
         self.filepath = filepath
@@ -611,7 +611,7 @@ class FullMetaEditorDialog(tk.Toplevel):
         notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=6)
 
         ch_tab = ttk.Frame(notebook, padding=8)
-        notebook.add(ch_tab, text="16 MIDI-каналов (VanBasco)")
+        notebook.add(ch_tab, text="16 MIDI-каналов")
 
         ch_tree_box = ttk.Frame(ch_tab)
         ch_tree_box.pack(fill=tk.BOTH, expand=True)
