@@ -4,16 +4,16 @@
 
 **Открытая утилита с графическим интерфейсом для пакетного редактирования метаданных, исправления кодировок и настройки инструментов внутри MIDI-файлов.**
 
-[![License: MIT](https://shields.io)](LICENSE)
-[![Python 3.10+](https://shields.io)](https://python.org)
-[![Platform](https://shields.io)]()
-[![Build Status](https://github.com)](https://github.com)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://python.org)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey.svg)]()
+[![Build Status](https://github.com/KobanOff/midi-meta-editor/actions/workflows/build-windows.yml/badge.svg)](https://github.com/KobanOff/midi-meta-editor/actions)
 
-![SMF 0/1](https://shields.io)
-![GM](https://shields.io)
-![GM2](https://shields.io)
-![GS](https://shields.io)
-![XG](https://shields.io)
+![SMF 0/1](https://img.shields.io/badge/Format-SMF%200%2F1-blueviolet.svg)
+![GM](https://img.shields.io/badge/Standard-GM-green.svg)
+![GM2](https://img.shields.io/badge/Standard-GM2-green.svg)
+![GS](https://img.shields.io/badge/Standard-Roland%20GS-orange.svg)
+![XG](https://img.shields.io/badge/Standard-Yamaha%20XG-red.svg)
 
 </div>
 
