@@ -107,12 +107,49 @@ def extract_raw_bytes(mido_str: str) -> bytes:
     except UnicodeEncodeError:
         return mido_str.encode('utf-8', errors='replace')
 
+def score_russian_readability(text: str) -> float:
+    if not text:
+        return 0.0
+    score = 0.0
+    vowels = set("аеёиоуыэюяАЕЁИОУЫЭЮЯ")
+    consonants = set("бвгджзйклмнпрстфхцчшщБВГДЖЗЙКЛМНПРСТФХЦЧШЩ")
+    pseudo_or_junk = set("¦╠└┘┌┐┴┬├─┼═║╣╔╗╚╝╦╩╬▀▄█▌▐░▒▓■□▪▫•◘○◙♂♀♪♫☼►◄↕‼¶§▬↨↑↓→←∟↔▲▼Ѓѓ‚„…†‡€‰‹›‘’“”–—™¤§©®°±µ·»«¿¡¬ÐÑ×ØÞßàáâãäåæçèéêëìíîïðñòóôõö÷øùúûüýþÿ\ufffd")
+
+    prev_type = None
+    for i, ch in enumerate(text):
+        if ch in vowels or ch in consonants:
+            score += 2.0
+            if i > 0 and ch.islower():
+                score += 0.5
+            cur_type = "v" if ch in vowels else "c"
+            if prev_type and prev_type != cur_type:
+                score += 0.6
+            prev_type = cur_type
+        elif "a" <= ch.lower() <= "z" or ch.isdigit():
+            score += 1.0
+            prev_type = None
+        elif ch in " -.,!?():;'\"/\\":
+            score += 0.5
+            prev_type = None
+        elif ch in pseudo_or_junk:
+            score -= 6.0
+            prev_type = None
+        elif ch in "Ёў":
+            score -= 2.5
+            prev_type = None
+        else:
+            score -= 2.0
+            prev_type = None
+
+    if re.search(r'(?:[РСÐÑ][^а-яА-Яa-zA-Z0-9\s]){2,}', text):
+        score -= 12.0
+
+    return score
+
 def repair_mojibake_text(text: str, mode: str = "auto") -> str:
-    """Исправляет сломанную кириллицу (двойную перекодировку CP1251<->CP866, KOI8-R и т.д.)."""
     if not text:
         return text
 
-    # Частые «обломки» заглавных букв после пересохранения в старых DOS/Windows-редакторах
     PATCH_MAP = {
         "L.¦": "А.М",
         "└.╠": "А.М",
@@ -141,44 +178,73 @@ def repair_mojibake_text(text: str, mode: str = "auto") -> str:
             except Exception:
                 return s
 
-        # Авто-режим: проверяем, нет ли в строке характерных «кракозябр» (рърЁхтшў и т.п.)
-        # Если в строке много букв Ё/ў/ъ/х/ш/щ подряд, пробуем прогнать через cp866 -> cp1251
-        weird_chars = sum(1 for ch in s if ch in "Ёў¦╠└┘┌┐└┴┬├─┼")
-        try:
-            cand = s.encode("cp866", errors="ignore").decode("cp1251", errors="ignore")
-            # Считаем обычные русские гласные/согласные в результате
-            good_ru = sum(1 for ch in cand if "а" <= ch.lower() <= "я" and ch not in "Ёўъ")
-            orig_ru = sum(1 for ch in s if "а" <= ch.lower() <= "я" and ch not in "Ёўъ")
-            if (weird_chars >= 1 and good_ru >= 3) or (good_ru > orig_ru + 2):
-                return cand
-        except Exception:
-            pass
+        candidates = [s]
+        for enc_from, enc_to in [
+            ("cp866", "cp1251"),
+            ("cp1251", "cp866"),
+            ("cp1251", "utf-8"),
+            ("latin1", "utf-8"),
+            ("latin1", "cp1251"),
+            ("koi8-r", "cp1251"),
+        ]:
+            try:
+                cand = s.encode(enc_from).decode(enc_to)
+                candidates.append(cand)
+            except Exception:
+                pass
 
-        return s
+        base_score = score_russian_readability(s)
+        best_text = s
+        best_score = base_score
+
+        for cand in candidates[1:]:
+            sc = score_russian_readability(cand)
+            if sc > best_score + 1.5:
+                best_score = sc
+                best_text = cand
+
+        return best_text
 
     return "\n".join(fix_line(ln) for ln in text.splitlines())
 
 def smart_decode_bytes(raw: bytes) -> str:
     if not raw:
         return ""
+    candidates = []
+
     try:
-        return raw.decode('utf-8')
+        u = raw.decode('utf-8')
+        candidates.append(u)
+        candidates.append(repair_mojibake_text(u, mode="auto"))
     except UnicodeDecodeError:
         pass
 
-    cyr_bytes = sum(1 for b in raw if (0xC0 <= b <= 0xFF) or b in (0xA8, 0xB8))
-    if cyr_bytes >= 2:
+    for enc in ('cp1251', 'cp866', 'koi8-r'):
         try:
-            decoded = raw.decode('cp1251')
-            return repair_mojibake_text(decoded, mode="auto")
+            d = raw.decode(enc)
+            candidates.append(d)
+            candidates.append(repair_mojibake_text(d, mode="auto"))
         except UnicodeDecodeError:
             pass
 
-    best = from_bytes(raw).best()
-    if best is not None:
-        return repair_mojibake_text(str(best), mode="auto")
+    best_cn = from_bytes(raw).best()
+    if best_cn is not None:
+        s_cn = str(best_cn)
+        candidates.append(s_cn)
+        candidates.append(repair_mojibake_text(s_cn, mode="auto"))
 
-    return raw.decode('latin1', errors='replace')
+    if not candidates:
+        return raw.decode('latin1', errors='replace')
+
+    best_str = candidates[0]
+    best_sc = score_russian_readability(best_str)
+    for c in candidates[1:]:
+        sc = score_russian_readability(c)
+        if sc > best_sc + 1.0:
+            best_sc = sc
+            best_str = c
+
+    return best_str
 
 def encode_for_mido(text: str, encoding: str = 'utf-8') -> str:
     try:
@@ -500,7 +566,6 @@ class FullMetaEditorDialog(tk.Toplevel):
         notebook = ttk.Notebook(self)
         notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=6)
 
-        # --- ВКЛАДКА 1: 16 MIDI-КАНАЛОВ ---
         ch_tab = ttk.Frame(notebook, padding=8)
         notebook.add(ch_tab, text="🎹 16 MIDI-каналов и Инструменты (VanBasco-вид)")
 
@@ -565,7 +630,6 @@ class FullMetaEditorDialog(tk.Toplevel):
 
         self.ch_tree.bind("<<TreeviewSelect>>", self._on_ch_select)
 
-        # --- ВКЛАДКА 2: ДОРОЖКИ ФАЙЛА (SMF) ---
         tr_tab = ttk.Frame(notebook, padding=8)
         notebook.add(tr_tab, text="📑 Дорожки контейнера (Track 0..N)")
 
@@ -627,13 +691,13 @@ class FullMetaEditorDialog(tk.Toplevel):
         parent.wait_window(self)
 
     def _fix_all_card_mojibake(self):
-        self.title_var.set(repair_mojibake_text(self.title_var.get(), mode="cp866_to_cp1251"))
-        self.copy_var.set(repair_mojibake_text(self.copy_var.get(), mode="cp866_to_cp1251"))
+        self.title_var.set(repair_mojibake_text(self.title_var.get(), mode="auto"))
+        self.copy_var.set(repair_mojibake_text(self.copy_var.get(), mode="auto"))
         cur_txt = self.text_widget.get("1.0", "end-1c")
         self.text_widget.delete("1.0", "end")
-        self.text_widget.insert("1.0", repair_mojibake_text(cur_txt, mode="cp866_to_cp1251"))
+        self.text_widget.insert("1.0", repair_mojibake_text(cur_txt, mode="auto"))
         for t in self.track_list:
-            t["name"] = repair_mojibake_text(t["name"], mode="cp866_to_cp1251")
+            t["name"] = repair_mojibake_text(t["name"], mode="auto")
             if self.tracks_tree.exists(str(t["index"])):
                 self.tracks_tree.item(str(t["index"]), values=(f"Track {t['index']}", t["name"]))
 
@@ -1027,18 +1091,21 @@ class MidiMetaEditorApp:
     def action_fix_encoding(self):
         for item_id in self._target_items():
             st = self.meta_store[item_id]
-            cur_new = st["new_title"]
-            fixed = repair_mojibake_text(cur_new, mode="auto")
-            if fixed == cur_new:
-                fixed = repair_mojibake_text(cur_new, mode="cp866_to_cp1251")
-            if fixed == cur_new and st.get("raw_bytes"):
-                fixed = st["raw_bytes"].decode("cp1251", errors="replace")
+            base_title = st["orig_title"]
+            if st.get("raw_bytes"):
+                from_bytes_fixed = smart_decode_bytes(st["raw_bytes"])
+                if score_russian_readability(from_bytes_fixed) > score_russian_readability(base_title) + 1.0:
+                    fixed = from_bytes_fixed
+                else:
+                    fixed = repair_mojibake_text(base_title, mode="auto")
+            else:
+                fixed = repair_mojibake_text(base_title, mode="auto")
 
             fixed_copy = repair_mojibake_text(st["copyright"], mode="auto")
             fixed_text = repair_mojibake_text(st["text"], mode="auto")
             fixed_tracks = [repair_mojibake_text(t["name"], mode="auto") for t in st["tracks"]]
 
-            if fixed != cur_new or fixed_copy != st["copyright"] or fixed_text != st["text"]:
+            if fixed != st["new_title"] or fixed_copy != st["copyright"] or fixed_text != st["text"]:
                 st["edited_full"] = {
                     "title": fixed,
                     "copyright": fixed_copy,
@@ -1049,6 +1116,10 @@ class MidiMetaEditorApp:
                     "add_gm_reset": False
                 }
                 self._update_row_new_title(item_id, fixed, "Исправлена кодировка")
+            else:
+                vals = list(self.tree.item(item_id, "values"))
+                vals[4] = "Кодировка в порядке"
+                self.tree.item(item_id, values=vals)
 
     def action_translit(self):
         for item_id in self._target_items():
@@ -1078,7 +1149,7 @@ class MidiMetaEditorApp:
 
             st["edited_full"] = {
                 "title": title,
-                "copyright": repair_mojibake_text(st["copyright"], mode="auto") if st["copyright"] else "MIDI.ru Archive",
+                "copyright": repair_mojibake_text(st["copyright"], mode="auto") if st["copyright"] else "MIDI Archive",
                 "text": repair_mojibake_text(st["text"], mode="auto"),
                 "tracks": [repair_mojibake_text(t["name"], mode="auto") for t in st["tracks"]],
                 "channels": updated_channels,
