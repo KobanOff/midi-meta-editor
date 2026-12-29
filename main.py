@@ -7,6 +7,12 @@ from tkinter import filedialog, messagebox, ttk
 import mido
 from charset_normalizer import from_bytes
 
+try:
+    from tkinterdnd2 import DND_FILES, TkinterDnD
+    HAS_DND = True
+except ImportError:
+    HAS_DND = False
+
 TRANSLIT_MAP = {
     'а': 'a', 'б': 'b', 'в': 'v', 'г': 'g', 'д': 'd', 'е': 'e', 'ё': 'yo',
     'ж': 'zh', 'з': 'z', 'и': 'i', 'й': 'y', 'к': 'k', 'л': 'l', 'м': 'm',
@@ -68,6 +74,7 @@ def encode_for_mido(text: str, encoding: str = 'utf-8') -> str:
         return text.encode(encoding, errors='replace').decode('latin1')
     except Exception:
         return text.encode('utf-8').decode('latin1')
+
 def bind_standard_edit_menu(widget):
     def delete_selection():
         try:
@@ -288,7 +295,6 @@ class FullMetaEditorDialog(tk.Toplevel):
         self.text_widget.pack(fill=tk.X)
         bind_standard_edit_menu(self.text_widget)
 
-
         tracks_frame = ttk.LabelFrame(
             self,
             text="4. Дорожки внутри файла (выберите дорожку для правки в поле ниже)",
@@ -448,20 +454,22 @@ class FullMetaEditorDialog(tk.Toplevel):
         }
         self.destroy()
 
-
-
 class MidiMetaEditorApp:
+    MAX_WARN_FILES = 1000
+
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("MIDI Meta Editor (Open Source)")
         self.root.geometry("1260x660")
 
         self.files_data = {}
+        self.loaded_paths = set()
         self.meta_store = {}
         self.backup_var = tk.BooleanVar(value=True)
         self.save_encoding_var = tk.StringVar(value="utf-8")
 
         self._build_ui()
+        self._setup_drag_and_drop()
 
     @staticmethod
     def _display_text(text: str) -> str:
@@ -471,7 +479,10 @@ class MidiMetaEditorApp:
         top_frame = ttk.Frame(self.root, padding=10)
         top_frame.pack(fill=tk.X)
 
-        ttk.Button(top_frame, text="📂 Открыть папку с MIDI", command=self.load_folder).pack(side=tk.LEFT, padx=5)
+        ttk.Button(top_frame, text="📄 Открыть файлы", command=self.load_files).pack(side=tk.LEFT, padx=(0, 5))
+        ttk.Button(top_frame, text="📂 Открыть папку", command=self.load_folder).pack(side=tk.LEFT, padx=5)
+        ttk.Button(top_frame, text="🗑 Очистить список", command=self.clear_all).pack(side=tk.LEFT, padx=5)
+
         ttk.Checkbutton(top_frame, text="Делать бэкап (.bak)", variable=self.backup_var).pack(side=tk.RIGHT, padx=5)
 
         enc_box = ttk.Combobox(
@@ -527,15 +538,46 @@ class MidiMetaEditorApp:
         table_frame.columnconfigure(0, weight=1)
 
         self.tree.bind("<Double-1>", self.on_double_click)
+        self.tree.bind("<Delete>", lambda e: self.remove_selected_rows())
         self.tree.bind("<Shift-MouseWheel>", lambda e: self.tree.xview_scroll(int(-1 * (e.delta / 120)), "units"))
 
         bottom_frame = ttk.Frame(self.root, padding=10)
         bottom_frame.pack(fill=tk.X)
 
-        self.status_label = ttk.Label(bottom_frame, text="Готово к работе. Выберите папку с .mid файлами.")
+        dnd_hint = "или перетащите файлы/папки прямо в окно" if HAS_DND else ""
+        self.status_label = ttk.Label(bottom_frame, text=f"Готово к работе. Выберите файлы, папку {dnd_hint}.")
         self.status_label.pack(side=tk.LEFT)
 
         ttk.Button(bottom_frame, text="💾 Сохранить изменения в MIDI", command=self.save_all).pack(side=tk.RIGHT, padx=5)
+
+    def _setup_drag_and_drop(self):
+        if not HAS_DND:
+            return
+        self.root.drop_target_register(DND_FILES)
+        self.root.dnd_bind("<<Drop>>", self._on_drop)
+
+    def _on_drop(self, event):
+        raw_paths = self.root.tk.splitlist(event.data)
+        self.process_paths(raw_paths, clear_before=False)
+
+    def clear_all(self):
+        self.tree.delete(*self.tree.get_children())
+        self.files_data.clear()
+        self.loaded_paths.clear()
+        self.meta_store.clear()
+        self.status_label.config(text="Список очищен.")
+
+    def remove_selected_rows(self):
+        selected = self.tree.selection()
+        if not selected:
+            return
+        for item_id in selected:
+            path = self.files_data.pop(item_id, None)
+            if path:
+                self.loaded_paths.discard(os.path.normcase(os.path.abspath(path)))
+            self.meta_store.pop(item_id, None)
+            self.tree.delete(item_id)
+        self.status_label.config(text=f"Файлов в списке: {len(self.files_data)}")
 
     def _target_items(self):
         selected = self.tree.selection()
@@ -548,49 +590,94 @@ class MidiMetaEditorApp:
         vals[4] = status_text
         self.tree.item(item_id, values=vals)
 
+    def load_files(self):
+        files = filedialog.askopenfilenames(
+            title="Выберите один или несколько MIDI файлов",
+            filetypes=[("MIDI файлы", "*.mid *.midi"), ("Все файлы", "*.*")]
+        )
+        if files:
+            self.process_paths(files, clear_before=False)
 
     def load_folder(self):
         folder = filedialog.askdirectory(title="Выберите папку с MIDI файлами")
-        if not folder:
+        if folder:
+            self.process_paths([folder], clear_before=True)
+
+    def process_paths(self, paths, clear_before: bool = False):
+        candidate_files = []
+
+        for p in paths:
+            clean_p = p.strip("{}")
+            if os.path.isfile(clean_p):
+                if clean_p.lower().endswith((".mid", ".midi")):
+                    candidate_files.append(clean_p)
+            elif os.path.isdir(clean_p):
+                for root_dir, _, files in os.walk(clean_p):
+                    for file in sorted(files):
+                        if file.lower().endswith((".mid", ".midi")):
+                            candidate_files.append(os.path.join(root_dir, file))
+
+        if not candidate_files:
+            messagebox.showinfo("Нет файлов", "MIDI-файлы (.mid, .midi) не найдены.")
             return
 
-        self.tree.delete(*self.tree.get_children())
-        self.files_data.clear()
-        self.meta_store.clear()
+        if len(candidate_files) > self.MAX_WARN_FILES:
+            proceed = messagebox.askyesno(
+                "Обнаружено очень много файлов",
+                f"Найдено файлов: {len(candidate_files)}.\n"
+                f"Загрузка такого большого объёма может занять продолжительное время.\n\n"
+                f"Загрузить только первые {self.MAX_WARN_FILES} файлов?\n"
+                f"• «Да» — загрузить первые {self.MAX_WARN_FILES} шт.\n"
+                f"• «Нет» — загрузить все {len(candidate_files)} шт."
+            )
+            if proceed:
+                candidate_files = candidate_files[:self.MAX_WARN_FILES]
 
-        count = 0
-        for root_dir, _, files in os.walk(folder):
-            for file in sorted(files):
-                if file.lower().endswith((".mid", ".midi")):
-                    full_path = os.path.join(root_dir, file)
-                    meta = read_midi_full_meta(full_path)
-                    cur_title = meta["title"]
-                    disp = self._display_text(cur_title)
+        if clear_before:
+            self.clear_all()
 
-                    info_parts = [f"дорожек: {len(meta['tracks'])}"]
-                    if meta["copyright"]:
-                        info_parts.append("©")
-                    if meta["text"]:
-                        info_parts.append("text")
-                    status = f"Загружен ({', '.join(info_parts)})"
+        added = 0
+        total = len(candidate_files)
 
-                    item_id = self.tree.insert(
-                        "", tk.END,
-                        values=(file, meta["format"], disp, disp, status)
-                    )
-                    self.files_data[item_id] = full_path
-                    self.meta_store[item_id] = {
-                        "orig_title": cur_title,
-                        "new_title": cur_title,
-                        "raw_bytes": meta["raw_bytes"],
-                        "copyright": meta["copyright"],
-                        "text": meta["text"],
-                        "tracks": meta["tracks"],
-                        "edited_full": None
-                    }
-                    count += 1
+        for i, full_path in enumerate(candidate_files, start=1):
+            norm_path = os.path.normcase(os.path.abspath(full_path))
+            if norm_path in self.loaded_paths:
+                continue
 
-        self.status_label.config(text=f"Найдено MIDI файлов: {count}")
+            meta = read_midi_full_meta(full_path)
+            cur_title = meta["title"]
+            disp = self._display_text(cur_title)
+            filename = os.path.basename(full_path)
+
+            info_parts = [f"дорожек: {len(meta['tracks'])}"]
+            if meta["copyright"]:
+                info_parts.append("©")
+            if meta["text"]:
+                info_parts.append("text")
+            status = f"Загружен ({', '.join(info_parts)})"
+
+            item_id = self.tree.insert(
+                "", tk.END,
+                values=(filename, meta["format"], disp, disp, status)
+            )
+            self.files_data[item_id] = full_path
+            self.loaded_paths.add(norm_path)
+            self.meta_store[item_id] = {
+                "orig_title": cur_title,
+                "new_title": cur_title,
+                "raw_bytes": meta["raw_bytes"],
+                "copyright": meta["copyright"],
+                "text": meta["text"],
+                "tracks": meta["tracks"],
+                "edited_full": None
+            }
+            added += 1
+
+            if i % 100 == 0:
+                self.status_label.config(text=f"Загрузка: {i} из {total}...")
+                self.root.update_idletasks()
+
+        self.status_label.config(text=f"Добавлено: {added} | Всего в списке: {len(self.files_data)}")
 
     def on_double_click(self, event):
         item_id = self.tree.identify_row(event.y)
@@ -709,6 +796,6 @@ class MidiMetaEditorApp:
         self.status_label.config(text=f"Сохранено файлов: {changed}")
 
 if __name__ == "__main__":
-    root = tk.Tk()
+    root = TkinterDnD.Tk() if HAS_DND else tk.Tk()
     app = MidiMetaEditorApp(root)
     root.mainloop()
