@@ -150,6 +150,7 @@ def decode_bytes_with_mode(raw: bytes, mode: str = "auto") -> str:
         pass
 
     cp1251_str = raw.decode("cp1251", errors="replace")
+    has_copyright_byte = b"\xa9" in raw
     candidates.append(("cp1251", cp1251_str))
     candidates.append(("cp866", raw.decode("cp866", errors="replace")))
     candidates.append(("koi8-r", raw.decode("koi8-r", errors="replace")))
@@ -175,7 +176,7 @@ def decode_bytes_with_mode(raw: bytes, mode: str = "auto") -> str:
         if name == "utf-8":
             sc += 2.0
         elif name == "cp1251":
-            sc += 1.0
+            sc += 4.0 if has_copyright_byte else 1.0
         if sc > best_score:
             best_score, best_text = sc, cand_text
     return best_text
@@ -213,16 +214,11 @@ def read_midi_full_meta(filepath: str, enc_mode: str = "auto") -> dict:
         found_titles = []
         found_copyrights = []
 
-        channels = {
-            ch: {
-                "channel": ch, "notes": 0, "min_note": 128, "max_note": -1,
-                "program": None, "volume": None, "pan": None
-            }
-            for ch in range(16)
-        }
+        channels = {}
 
         for idx, track in enumerate(mid.tracks):
             abs_tick = 0
+            cur_port = 0
             t_name = ""
             t_raw = b""
             track_notes = 0
@@ -240,6 +236,8 @@ def read_midi_full_meta(filepath: str, enc_mode: str = "auto") -> dict:
 
                 if msg.type == 'set_tempo' and tempo_bpm == 120:
                     tempo_bpm = round(mido.tempo2bpm(msg.tempo))
+                elif msg.type == 'midi_port':
+                    cur_port = msg.port
 
                 elif msg.type in ('track_name', 'copyright', 'text', 'lyrics', 'marker', 'cue_point', 'instrument_name'):
                     raw_val = extract_raw_bytes(msg.name if msg.type == 'track_name' else msg.text)
@@ -307,7 +305,13 @@ def read_midi_full_meta(filepath: str, enc_mode: str = "auto") -> dict:
                         standards.add("XG")
 
                 elif hasattr(msg, 'channel'):
-                    ch = msg.channel
+                    ch = cur_port * 16 + msg.channel
+                    if ch not in channels:
+                        channels[ch] = {
+                            "channel": ch, "port": cur_port, "raw_ch": msg.channel,
+                            "notes": 0, "min_note": 128, "max_note": -1,
+                            "program": None, "volume": None, "pan": None
+                        }
                     if msg.type == 'note_on' and msg.velocity > 0:
                         channels[ch]["notes"] += 1
                         if msg.note < channels[ch]["min_note"]:
@@ -339,7 +343,10 @@ def read_midi_full_meta(filepath: str, enc_mode: str = "auto") -> dict:
             syllables = joined_dec.split("\x00")
             karaoke_text = format_karaoke_syllables(syllables)
 
-        active_channels = [c for c in channels.values() if c["notes"] > 0 or c["program"] is not None]
+        active_channels = [
+            channels[k] for k in sorted(channels.keys())
+            if channels[k]["notes"] > 0 or channels[k]["program"] is not None
+        ]
         missing_pc = sum(1 for c in active_channels if c["notes"] > 0 and c["program"] is None)
         std_str = "/".join(sorted(standards)) if standards else "Standard"
 
@@ -512,14 +519,19 @@ def write_midi_full_meta(
             mid.tracks[0].insert(0, mido.Message('sysex', data=(0x7E, 0x7F, 0x09, 0x01), time=0))
 
     if channel_patches:
-        for ch, prog in channel_patches.items():
+        for g_ch, prog in channel_patches.items():
             if prog is None:
                 continue
+            target_port = g_ch // 16
+            raw_ch = g_ch % 16
             target_track = None
             updated = False
             for track in mid.tracks:
+                cur_p = 0
                 for msg in track:
-                    if hasattr(msg, 'channel') and msg.channel == ch:
+                    if msg.type == 'midi_port':
+                        cur_p = msg.port
+                    elif hasattr(msg, 'channel') and msg.channel == raw_ch and cur_p == target_port:
                         if target_track is None:
                             target_track = track
                         if msg.type == 'program_change':
@@ -531,7 +543,9 @@ def write_midi_full_meta(
             if not updated:
                 if target_track is None:
                     target_track = mid.tracks[0]
-                target_track.insert(0, mido.Message('program_change', channel=ch, program=prog, time=0))
+                if target_port > 0:
+                    target_track.insert(0, mido.MetaMessage('midi_port', port=target_port, time=0))
+                target_track.insert(0, mido.Message('program_change', channel=raw_ch, program=prog, time=0))
 
     mid.save(filepath)
 class FullMetaEditorDialog(tk.Toplevel):
@@ -611,7 +625,7 @@ class FullMetaEditorDialog(tk.Toplevel):
         notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=6)
 
         ch_tab = ttk.Frame(notebook, padding=8)
-        notebook.add(ch_tab, text="16 MIDI-каналов")
+        notebook.add(ch_tab, text="MIDI-каналы и инструменты")
 
         ch_tree_box = ttk.Frame(ch_tab)
         ch_tree_box.pack(fill=tk.BOTH, expand=True)
@@ -666,7 +680,10 @@ class FullMetaEditorDialog(tk.Toplevel):
         self.channels_data = [dict(c) for c in meta.get("channels", [])]
         for c in self.channels_data:
             ch = c["channel"]
-            ch_label = f"Ch {ch + 1} (Ударные)" if ch == 9 else f"Ch {ch + 1}"
+            port = c.get("port", ch // 16)
+            raw_ch = c.get("raw_ch", ch % 16)
+            port_prefix = f"P{port + 1}:" if port > 0 else ""
+            ch_label = f"{port_prefix}Ch {ch + 1} (Ударные)" if raw_ch == 9 else f"{port_prefix}Ch {ch + 1}"
             rng = f"{midi_note_to_name(c['min_note'])} - {midi_note_to_name(c['max_note'])}" if c["notes"] > 0 else "-"
             inst_str = self._format_program(ch, c["program"])
             vp_str = f"{c['volume'] if c['volume'] is not None else '-'} / {c['pan'] if c['pan'] is not None else '-'}"
@@ -842,7 +859,7 @@ class FullMetaEditorDialog(tk.Toplevel):
     def _format_program(ch: int, prog: int | None) -> str:
         if prog is None:
             return "[Не задан — играет Piano (0)]"
-        if ch == 9:
+        if (ch % 16) == 9:
             return DRUM_KITS.get(prog, f"{prog}: Drum Kit")
         return GM_INSTRUMENTS[prog] if 0 <= prog < 128 else str(prog)
 
@@ -854,7 +871,7 @@ class FullMetaEditorDialog(tk.Toplevel):
         self.sel_ch_lbl.config(text=f"Канал {ch + 1}:")
         c_item = next((c for c in self.channels_data if c["channel"] == ch), None)
         if c_item:
-            if ch == 9:
+            if (ch % 16) == 9:
                 self.inst_combo.config(values=["[Не задан — Standard Kit 0]"] + list(DRUM_KITS.values()))
             else:
                 self.inst_combo.config(values=["[Не задан — пианино по умолчанию]"] + GM_INSTRUMENTS)
