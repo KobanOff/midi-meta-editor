@@ -1,3 +1,4 @@
+# === РАЗДЕЛ: Импорты и проверка Drag-and-Drop ===
 import os
 import re
 import shutil
@@ -12,6 +13,7 @@ try:
 except ImportError:
     HAS_DND = False
 
+# === РАЗДЕЛ: Справочник инструментов GM и ударных (только для просмотра каналов) ===
 GM_INSTRUMENTS = [
     "0: Acoustic Grand Piano", "1: Bright Acoustic Piano", "2: Electric Grand Piano",
     "3: Honky-tonk Piano", "4: Electric Piano 1 (Rhodes)", "5: Electric Piano 2 (DX)",
@@ -63,6 +65,8 @@ NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 
 def midi_note_to_name(note: int) -> str:
     return f"{NOTE_NAMES[note % 12]}{(note // 12) - 1}"
+
+# === РАЗДЕЛ: Транслит и очистка названий от технических тегов ===
 TRANSLIT_MAP = {
     'а': 'a', 'б': 'b', 'в': 'v', 'г': 'g', 'д': 'd', 'е': 'e', 'ё': 'yo',
     'ж': 'zh', 'з': 'z', 'и': 'i', 'й': 'y', 'к': 'k', 'л': 'l', 'м': 'm',
@@ -105,6 +109,9 @@ GENERIC_TRACK_NAMES = {
     "karaoke", "lyrics", "vocal", "voice", "tempo track", "master"
 }
 
+TEXT_META_TYPES = ('track_name', 'copyright', 'text', 'lyrics', 'marker', 'cue_point', 'instrument_name')
+
+# === РАЗДЕЛ: Умный декодер кодировок и сборка караоке ===
 def _score_russian_readability(text: str) -> float:
     if not text:
         return -9999.0
@@ -130,6 +137,7 @@ def _score_russian_readability(text: str) -> float:
         elif ch in ("Р", "С", "Ð", "Ñ"):
             score -= 0.5
     return score
+
 def decode_bytes_with_mode(raw: bytes, mode: str = "auto") -> str:
     if not raw:
         return ""
@@ -199,12 +207,13 @@ def format_karaoke_syllables(syllables: list[str]) -> str:
         else:
             out.append(syl)
     return "".join(out).strip()
+
+# === РАЗДЕЛ: Чтение всех текстовых метаданных и портов из MIDI ===
 def read_midi_full_meta(filepath: str, enc_mode: str = "auto") -> dict:
     try:
         mid = mido.MidiFile(filepath, clip=True)
         smf_type = f"SMF {mid.type}"
         standards = set()
-        tempo_bpm = 120
         tpb = mid.ticks_per_beat or 480
 
         tracks_info = []
@@ -213,7 +222,6 @@ def read_midi_full_meta(filepath: str, enc_mode: str = "auto") -> dict:
         note_lines = []
         found_titles = []
         found_copyrights = []
-
         channels = {}
 
         for idx, track in enumerate(mid.tracks):
@@ -234,23 +242,25 @@ def read_midi_full_meta(filepath: str, enc_mode: str = "auto") -> dict:
                 abs_tick += msg.time
                 bar_num = (abs_tick // (tpb * 4)) + 1
 
-                if msg.type == 'set_tempo' and tempo_bpm == 120:
-                    tempo_bpm = round(mido.tempo2bpm(msg.tempo))
-                elif msg.type == 'midi_port':
+                if msg.type == 'midi_port':
                     cur_port = msg.port
 
-                elif msg.type in ('track_name', 'copyright', 'text', 'lyrics', 'marker', 'cue_point', 'instrument_name'):
+                elif msg.type in TEXT_META_TYPES:
                     raw_val = extract_raw_bytes(msg.name if msg.type == 'track_name' else msg.text)
                     dec_val = decode_bytes_with_mode(raw_val, enc_mode)
                     clean_dec = dec_val.strip()
 
                     all_text_events.append({
                         "track": idx,
+                        "msg_idx": m_idx,
                         "bar": bar_num,
                         "tick": abs_tick,
                         "type": msg.type,
                         "raw": raw_val,
-                        "text": clean_dec
+                        "text": clean_dec,
+                        "orig_text": clean_dec,
+                        "deleted": False,
+                        "is_new": False
                     })
 
                     if msg.type == 'track_name':
@@ -293,6 +303,9 @@ def read_midi_full_meta(filepath: str, enc_mode: str = "auto") -> dict:
                     elif msg.type in ('marker', 'cue_point') and abs_tick == 0 and clean_dec:
                         if clean_dec.lower() not in GENERIC_TRACK_NAMES:
                             found_titles.append((3, idx, clean_dec, raw_val))
+
+
+                # === БЛОК: Определение стандарта (GM / GM2 / GS / XG) ===
                 elif msg.type == 'sysex':
                     data = msg.data
                     if len(data) >= 4 and data[0] == 0x7E and data[2] == 0x09 and data[3] == 0x01:
@@ -304,30 +317,32 @@ def read_midi_full_meta(filepath: str, enc_mode: str = "auto") -> dict:
                     elif len(data) >= 4 and data[0] == 0x43 and (data[1] & 0xF0) == 0x10 and data[2] == 0x4C:
                         standards.add("XG")
 
+                # === БЛОК: Сбор статистики по каналам и портам (только для просмотра) ===
                 elif hasattr(msg, 'channel'):
-                    ch = cur_port * 16 + msg.channel
-                    if ch not in channels:
-                        channels[ch] = {
-                            "channel": ch, "port": cur_port, "raw_ch": msg.channel,
+                    g_ch = cur_port * 16 + msg.channel
+                    if g_ch not in channels:
+                        channels[g_ch] = {
+                            "channel": g_ch, "port": cur_port, "raw_ch": msg.channel,
                             "notes": 0, "min_note": 128, "max_note": -1,
                             "program": None, "volume": None, "pan": None
                         }
                     if msg.type == 'note_on' and msg.velocity > 0:
-                        channels[ch]["notes"] += 1
-                        if msg.note < channels[ch]["min_note"]:
-                            channels[ch]["min_note"] = msg.note
-                        if msg.note > channels[ch]["max_note"]:
-                            channels[ch]["max_note"] = msg.note
-                    elif msg.type == 'program_change' and channels[ch]["program"] is None:
-                        channels[ch]["program"] = msg.program
+                        channels[g_ch]["notes"] += 1
+                        if msg.note < channels[g_ch]["min_note"]:
+                            channels[g_ch]["min_note"] = msg.note
+                        if msg.note > channels[g_ch]["max_note"]:
+                            channels[g_ch]["max_note"] = msg.note
+                    elif msg.type == 'program_change' and channels[g_ch]["program"] is None:
+                        channels[g_ch]["program"] = msg.program
                     elif msg.type == 'control_change':
-                        if msg.control == 7 and channels[ch]["volume"] is None:
-                            channels[ch]["volume"] = msg.value
-                        elif msg.control == 10 and channels[ch]["pan"] is None:
-                            channels[ch]["pan"] = msg.value
+                        if msg.control == 7 and channels[g_ch]["volume"] is None:
+                            channels[g_ch]["volume"] = msg.value
+                        elif msg.control == 10 and channels[g_ch]["pan"] is None:
+                            channels[g_ch]["pan"] = msg.value
 
             tracks_info.append({"index": idx, "name": t_name, "raw": t_raw, "notes": track_notes})
 
+        # === БЛОК: Выбор главного названия, автора и сборка караоке ===
         found_titles.sort(key=lambda x: (x[0], x[1]))
         main_title = found_titles[0][2] if found_titles else (tracks_info[0]["name"] if tracks_info else "")
         main_raw_bytes = found_titles[0][3] if found_titles else (tracks_info[0]["raw"] if tracks_info else b"")
@@ -347,14 +362,12 @@ def read_midi_full_meta(filepath: str, enc_mode: str = "auto") -> dict:
             channels[k] for k in sorted(channels.keys())
             if channels[k]["notes"] > 0 or channels[k]["program"] is not None
         ]
-        missing_pc = sum(1 for c in active_channels if c["notes"] > 0 and c["program"] is None)
         std_str = "/".join(sorted(standards)) if standards else "Standard"
 
         return {
             "ok": True,
             "format": f"{smf_type} ({std_str})",
             "smf_type": smf_type,
-            "tempo": tempo_bpm,
             "title": main_title,
             "raw_bytes": main_raw_bytes,
             "copyright": copyright_text,
@@ -362,18 +375,22 @@ def read_midi_full_meta(filepath: str, enc_mode: str = "auto") -> dict:
             "karaoke": karaoke_text,
             "all_events": all_text_events,
             "tracks": tracks_info,
-            "channels": active_channels,
-            "missing_pc": missing_pc
+            "channels": active_channels
         }
     except Exception as e:
         return {
-            "ok": False, "format": "Unknown", "smf_type": "Unknown", "tempo": 120,
+            "ok": False, "format": "Unknown", "smf_type": "Unknown",
             "title": f"[Ошибка: {e}]", "raw_bytes": b"", "copyright": "",
             "text": "", "karaoke": "", "all_events": [], "tracks": [],
-            "channels": [], "missing_pc": 0
+            "channels": []
         }
+
+
+# === РАЗДЕЛ: Контекстное меню (Копировать / Вставить / Удалить) ===
 def bind_standard_edit_menu(widget):
     def delete_selection():
+        if str(widget.cget("state")) == "disabled":
+            return
         try:
             if isinstance(widget, tk.Text):
                 if widget.tag_ranges("sel"):
@@ -419,14 +436,16 @@ def bind_standard_edit_menu(widget):
     widget.bind("<Button-3>", show_menu)
     widget.bind("<Control-KeyPress>", on_ctrl_key)
 
+# === РАЗДЕЛ: Запись текстовых метаданных в MIDI (без изменения нот и инструментов) ===
 def write_midi_full_meta(
     filepath: str,
     title: str,
     copyright_text: str | None = None,
     comment_text: str | None = None,
     track_names: list[str] | None = None,
-    channel_patches: dict[int, int] | None = None,
-    add_gm_reset: bool = False,
+    edited_events: list[dict] | None = None,
+    karaoke_edited: bool = False,
+    new_karaoke_text: str | None = None,
     reencode_karaoke_from: str | None = None,
     backup: bool = True,
     encoding: str = 'utf-8'
@@ -440,13 +459,84 @@ def write_midi_full_meta(
     if not mid.tracks:
         return
 
-    if reencode_karaoke_from:
+    # 1. Применение точечных правок / удалений / добавлений из таблицы "Все теги файла"
+    if edited_events is not None:
+        by_track_mod = {}
+        new_events = []
+        for ev in edited_events:
+            if ev.get("is_new"):
+                if not ev.get("deleted") and ev.get("text", "").strip():
+                    new_events.append(ev)
+            else:
+                by_track_mod[(ev["track"], ev["msg_idx"])] = ev
+
+        for t_idx, track in enumerate(mid.tracks):
+            new_track = mido.MidiTrack()
+            carry_time = 0
+            for m_idx, msg in enumerate(track):
+                mod = by_track_mod.get((t_idx, m_idx))
+                if mod is not None:
+                    if mod.get("deleted"):
+                        carry_time += msg.time
+                        continue
+                    enc_val = encode_for_mido(mod["text"], encoding)
+                    if msg.type == 'track_name':
+                        msg.name = enc_val
+                    else:
+                        msg.text = enc_val
+                msg.time += carry_time
+                carry_time = 0
+                new_track.append(msg)
+            if carry_time > 0 and new_track:
+                new_track[-1].time += carry_time
+            mid.tracks[t_idx] = new_track
+
+        for ev in new_events:
+            t_idx = min(max(0, ev["track"]), len(mid.tracks) - 1)
+            etype = ev["type"]
+            enc_val = encode_for_mido(ev["text"], encoding)
+            if etype == 'track_name':
+                meta_msg = mido.MetaMessage('track_name', name=enc_val, time=0)
+            else:
+                meta_msg = mido.MetaMessage(etype, text=enc_val, time=0)
+            mid.tracks[t_idx].insert(0, meta_msg)
+
+
+    # 2. Обновление текста песни / караоке (если редактировалось в окне караоке или менялась кодировка)
+    if karaoke_edited:
+        for t_idx, track in enumerate(mid.tracks):
+            new_track = mido.MidiTrack()
+            carry_time = 0
+            has_kar = any(m.type == 'text' and extract_raw_bytes(m.text).startswith(b'@KMIDI') for m in track)
+            abs_t = 0
+            for msg in track:
+                abs_t += msg.time
+                is_kar_msg = (msg.type == 'lyrics') or (
+                    msg.type == 'text' and (has_kar or abs_t > 0) and not extract_raw_bytes(msg.text).startswith(b'@')
+                )
+                if is_kar_msg:
+                    carry_time += msg.time
+                    continue
+                msg.time += carry_time
+                carry_time = 0
+                new_track.append(msg)
+            if carry_time > 0 and new_track:
+                new_track[-1].time += carry_time
+            mid.tracks[t_idx] = new_track
+
+        clean_kar = (new_karaoke_text or "").strip()
+        if clean_kar and clean_kar != "[В этом файле нет текста караоке / слогов]":
+            lines = clean_kar.splitlines()
+            insert_pos = 0
+            for line in lines:
+                line_val = "/" + line if insert_pos > 0 else line
+                enc_line = encode_for_mido(line_val, encoding)
+                mid.tracks[0].insert(insert_pos, mido.MetaMessage('lyrics', text=enc_line, time=0))
+                insert_pos += 1
+    elif reencode_karaoke_from:
         for track in mid.tracks:
             abs_t = 0
-            has_kar = any(
-                m.type == 'text' and extract_raw_bytes(m.text).startswith(b'@KMIDI')
-                for m in track
-            )
+            has_kar = any(m.type == 'text' and extract_raw_bytes(m.text).startswith(b'@KMIDI') for m in track)
             for msg in track:
                 abs_t += msg.time
                 if msg.type == 'lyrics':
@@ -458,6 +548,8 @@ def write_midi_full_meta(
                     if not rb.startswith(b'@'):
                         dec = decode_bytes_with_mode(rb, reencode_karaoke_from)
                         msg.text = encode_for_mido(dec, encoding)
+
+    # 3. Запись названий дорожек (track_name)
     if track_names is not None:
         for idx, track in enumerate(mid.tracks):
             if idx >= len(track_names):
@@ -483,6 +575,7 @@ def write_midi_full_meta(
         if not found:
             mid.tracks[0].insert(0, mido.MetaMessage('track_name', name=enc_title, time=0))
 
+    # 4. Запись автора / копирайта (copyright)
     if copyright_text is not None:
         enc_copy = encode_for_mido(copyright_text, encoding)
         found_copy = False
@@ -497,6 +590,7 @@ def write_midi_full_meta(
         if not found_copy and copyright_text.strip():
             mid.tracks[0].insert(0, mido.MetaMessage('copyright', text=enc_copy, time=0))
 
+    # 5. Запись служебного комментария в начале файла (text на такте 0)
     if comment_text is not None:
         enc_comm = encode_for_mido(comment_text, encoding)
         found_text = False
@@ -513,41 +607,10 @@ def write_midi_full_meta(
         if not found_text and comment_text.strip():
             mid.tracks[0].insert(0, mido.MetaMessage('text', text=enc_comm, time=0))
 
-    if add_gm_reset:
-        has_reset = any(msg.type == 'sysex' for track in mid.tracks for msg in track)
-        if not has_reset:
-            mid.tracks[0].insert(0, mido.Message('sysex', data=(0x7E, 0x7F, 0x09, 0x01), time=0))
-
-    if channel_patches:
-        for g_ch, prog in channel_patches.items():
-            if prog is None:
-                continue
-            target_port = g_ch // 16
-            raw_ch = g_ch % 16
-            target_track = None
-            updated = False
-            for track in mid.tracks:
-                cur_p = 0
-                for msg in track:
-                    if msg.type == 'midi_port':
-                        cur_p = msg.port
-                    elif hasattr(msg, 'channel') and msg.channel == raw_ch and cur_p == target_port:
-                        if target_track is None:
-                            target_track = track
-                        if msg.type == 'program_change':
-                            msg.program = prog
-                            updated = True
-                            break
-                if updated:
-                    break
-            if not updated:
-                if target_track is None:
-                    target_track = mid.tracks[0]
-                if target_port > 0:
-                    target_track.insert(0, mido.MetaMessage('midi_port', port=target_port, time=0))
-                target_track.insert(0, mido.Message('program_change', channel=raw_ch, program=prog, time=0))
-
     mid.save(filepath)
+
+
+# === РАЗДЕЛ: Диалог инспектора MIDI (просмотр по умолчанию + кнопка «Редактировать») ===
 class FullMetaEditorDialog(tk.Toplevel):
     ENC_MODES = [
         ("Авто (умный подбор)", "auto"),
@@ -562,14 +625,17 @@ class FullMetaEditorDialog(tk.Toplevel):
     def __init__(self, parent, filepath: str, filename: str, meta: dict):
         super().__init__(parent)
         self.title(f"Инспектор MIDI: {filename}")
-        self.geometry("880x740")
+        self.geometry("920x760")
         self.resizable(True, True)
         self.filepath = filepath
         self.filename = filename
         self.meta = meta
         self.result = None
         self.selected_reencode_mode = None
+        self.is_editing = False
+        self.karaoke_modified = False
 
+        # === БЛОК: Верхняя панель (информация о файле, кнопка «Редактировать» и кодировка) ===
         info_bar = ttk.Frame(self, padding=(10, 8, 10, 0))
         info_bar.pack(fill=tk.X)
         ttk.Label(
@@ -580,6 +646,14 @@ class FullMetaEditorDialog(tk.Toplevel):
 
         enc_bar = ttk.Frame(info_bar)
         enc_bar.pack(side=tk.RIGHT)
+
+        self.edit_toggle_btn = ttk.Button(
+            enc_bar,
+            text="Редактировать",
+            command=self._toggle_edit_mode
+        )
+        self.edit_toggle_btn.pack(side=tk.LEFT, padx=(0, 12))
+
         ttk.Label(enc_bar, text="Кодировка чтения:").pack(side=tk.LEFT, padx=(0, 4))
         self.read_enc_var = tk.StringVar(value=self.ENC_MODES[0][0])
         self.read_enc_combo = ttk.Combobox(
@@ -592,18 +666,21 @@ class FullMetaEditorDialog(tk.Toplevel):
         self.read_enc_combo.pack(side=tk.LEFT)
         self.read_enc_combo.bind("<<ComboboxSelected>>", self._on_read_encoding_changed)
 
+        # === БЛОК: Основные текстовые поля (Название, Копирайт, Информация) ===
         title_frame = ttk.LabelFrame(self, text="1. Название композиции (Track 0 — track_name)", padding=8)
         title_frame.pack(fill=tk.X, padx=10, pady=(8, 4))
 
         self.title_var = tk.StringVar(value=meta.get("title", ""))
-        title_entry = ttk.Entry(title_frame, textvariable=self.title_var, font=("Segoe UI", 10))
-        title_entry.pack(fill=tk.X, pady=(0, 5))
-        bind_standard_edit_menu(title_entry)
+        self.title_entry = ttk.Entry(title_frame, textvariable=self.title_var, font=("Segoe UI", 10))
+        self.title_entry.pack(fill=tk.X, pady=(0, 5))
+        bind_standard_edit_menu(self.title_entry)
 
         t_btns = ttk.Frame(title_frame)
         t_btns.pack(fill=tk.X)
-        ttk.Button(t_btns, text="Взять из имени файла", command=self._fill_from_filename).pack(side=tk.LEFT, padx=(0, 5))
-        ttk.Button(t_btns, text="Очистить от тегов (*XG/GS)", command=self._clean_title).pack(side=tk.LEFT, padx=(0, 5))
+        self.btn_from_fn = ttk.Button(t_btns, text="Взять из имени файла", command=self._fill_from_filename)
+        self.btn_from_fn.pack(side=tk.LEFT, padx=(0, 5))
+        self.btn_clean_t = ttk.Button(t_btns, text="Очистить от тегов (*XG/GS)", command=self._clean_title)
+        self.btn_clean_t.pack(side=tk.LEFT, padx=(0, 5))
 
         meta_row = ttk.Frame(self)
         meta_row.pack(fill=tk.X, padx=10, pady=4)
@@ -611,9 +688,9 @@ class FullMetaEditorDialog(tk.Toplevel):
         copy_frame = ttk.LabelFrame(meta_row, text="2. Автор / Копирайт (copyright)", padding=8)
         copy_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 5))
         self.copy_var = tk.StringVar(value=meta.get("copyright", ""))
-        copy_entry = ttk.Entry(copy_frame, textvariable=self.copy_var, font=("Segoe UI", 10))
-        copy_entry.pack(fill=tk.X)
-        bind_standard_edit_menu(copy_entry)
+        self.copy_entry = ttk.Entry(copy_frame, textvariable=self.copy_var, font=("Segoe UI", 10))
+        self.copy_entry.pack(fill=tk.X)
+        bind_standard_edit_menu(self.copy_entry)
 
         text_frame = ttk.LabelFrame(meta_row, text="3. Информация от автора (служебный text в начале)", padding=8)
         text_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(5, 0))
@@ -621,90 +698,13 @@ class FullMetaEditorDialog(tk.Toplevel):
         self.text_widget.insert("1.0", meta.get("text", ""))
         self.text_widget.pack(fill=tk.X)
         bind_standard_edit_menu(self.text_widget)
+
+
+        # === БЛОК: Вкладки с тегами, текстом песни, дорожками и каналами ===
         notebook = ttk.Notebook(self)
         notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=6)
 
-        ch_tab = ttk.Frame(notebook, padding=8)
-        notebook.add(ch_tab, text="MIDI-каналы и инструменты")
-
-        ch_tree_box = ttk.Frame(ch_tab)
-        ch_tree_box.pack(fill=tk.BOTH, expand=True)
-
-        self.ch_tree = ttk.Treeview(
-            ch_tree_box,
-            columns=("ch", "notes", "range", "inst", "vol_pan"),
-            show="headings",
-            height=7,
-            selectmode="browse"
-        )
-        self.ch_tree.heading("ch", text="Канал")
-        self.ch_tree.heading("notes", text="Нот")
-        self.ch_tree.heading("range", text="Диапазон")
-        self.ch_tree.heading("inst", text="Инструмент (Program Change)")
-        self.ch_tree.heading("vol_pan", text="Vol / Pan")
-
-        self.ch_tree.column("ch", width=110, stretch=False)
-        self.ch_tree.column("notes", width=65, stretch=False)
-        self.ch_tree.column("range", width=105, stretch=False)
-        self.ch_tree.column("inst", width=390, stretch=True)
-        self.ch_tree.column("vol_pan", width=110, stretch=False)
-
-        ch_scroll = ttk.Scrollbar(ch_tree_box, orient=tk.VERTICAL, command=self.ch_tree.yview)
-        self.ch_tree.configure(yscrollcommand=ch_scroll.set)
-        self.ch_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        ch_scroll.pack(side=tk.RIGHT, fill=tk.Y)
-
-        ch_edit_bar = ttk.Frame(ch_tab)
-        ch_edit_bar.pack(fill=tk.X, pady=(8, 0))
-
-        self.sel_ch_lbl = ttk.Label(ch_edit_bar, text="Выберите канал:", width=18)
-        self.sel_ch_lbl.pack(side=tk.LEFT)
-
-        self.inst_combo_var = tk.StringVar()
-        self.inst_combo = ttk.Combobox(
-            ch_edit_bar,
-            textvariable=self.inst_combo_var,
-            values=["[Не задан — пианино по умолчанию]"] + GM_INSTRUMENTS,
-            state="readonly",
-            width=45
-        )
-        self.inst_combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
-        self.inst_combo.bind("<<ComboboxSelected>>", self._on_inst_selected)
-
-        ttk.Button(
-            ch_edit_bar,
-            text="Заполнить пустые -> Piano (0)",
-            command=self._fill_missing_programs
-        ).pack(side=tk.RIGHT)
-
-        self.channels_data = [dict(c) for c in meta.get("channels", [])]
-        for c in self.channels_data:
-            ch = c["channel"]
-            port = c.get("port", ch // 16)
-            raw_ch = c.get("raw_ch", ch % 16)
-            port_prefix = f"P{port + 1}:" if port > 0 else ""
-            ch_label = f"{port_prefix}Ch {ch + 1} (Ударные)" if raw_ch == 9 else f"{port_prefix}Ch {ch + 1}"
-            rng = f"{midi_note_to_name(c['min_note'])} - {midi_note_to_name(c['max_note'])}" if c["notes"] > 0 else "-"
-            inst_str = self._format_program(ch, c["program"])
-            vp_str = f"{c['volume'] if c['volume'] is not None else '-'} / {c['pan'] if c['pan'] is not None else '-'}"
-            self.ch_tree.insert("", tk.END, iid=str(ch), values=(ch_label, c["notes"], rng, inst_str, vp_str))
-
-        self.ch_tree.bind("<<TreeviewSelect>>", self._on_ch_select)
-
-        kar_tab = ttk.Frame(notebook, padding=8)
-        notebook.add(kar_tab, text="Текст песни / Караоке")
-
-        kar_box = ttk.Frame(kar_tab)
-        kar_box.pack(fill=tk.BOTH, expand=True)
-        self.kar_text = tk.Text(kar_box, wrap=tk.WORD, font=("Segoe UI", 10))
-        kar_scroll = ttk.Scrollbar(kar_box, orient=tk.VERTICAL, command=self.kar_text.yview)
-        self.kar_text.configure(yscrollcommand=kar_scroll.set)
-        self.kar_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        kar_scroll.pack(side=tk.RIGHT, fill=tk.Y)
-        self.kar_text.insert("1.0", meta.get("karaoke", "") or "[В этом файле нет текста караоке / слогов]")
-        self.kar_text.config(state="disabled")
-        bind_standard_edit_menu(self.kar_text)
-
+        # --- Вкладка 1: Все теги файла (главный инструмент редактирования любого текста) ---
         ev_tab = ttk.Frame(notebook, padding=8)
         notebook.add(ev_tab, text="Все теги файла (Track 0..N)")
 
@@ -726,19 +726,58 @@ class FullMetaEditorDialog(tk.Toplevel):
         self.ev_tree.column("trk", width=85, stretch=False)
         self.ev_tree.column("bar", width=65, stretch=False)
         self.ev_tree.column("etype", width=115, stretch=False)
-        self.ev_tree.column("etext", width=520, stretch=True)
+        self.ev_tree.column("etext", width=550, stretch=True)
 
         ev_scroll = ttk.Scrollbar(ev_box, orient=tk.VERTICAL, command=self.ev_tree.yview)
         self.ev_tree.configure(yscrollcommand=ev_scroll.set)
         self.ev_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         ev_scroll.pack(side=tk.RIGHT, fill=tk.Y)
 
+        # Панель правки выбранного тега
+        ev_edit_bar = ttk.Frame(ev_tab)
+        ev_edit_bar.pack(fill=tk.X, pady=(6, 0))
+        ttk.Label(ev_edit_bar, text="Текст тега:").pack(side=tk.LEFT, padx=(0, 5))
+        self.ev_edit_var = tk.StringVar()
+        self.ev_edit_entry = ttk.Entry(ev_edit_bar, textvariable=self.ev_edit_var, font=("Segoe UI", 10))
+        self.ev_edit_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        bind_standard_edit_menu(self.ev_edit_entry)
+
+        # Кнопки управления тегами
         ev_btns = ttk.Frame(ev_tab)
         ev_btns.pack(fill=tk.X, pady=(6, 0))
-        ttk.Button(ev_btns, text="Взять выделенное в Название", command=self._use_event_as_title).pack(side=tk.LEFT, padx=(0, 5))
-        ttk.Button(ev_btns, text="Взять выделенное в Копирайт", command=self._use_event_as_copy).pack(side=tk.LEFT, padx=(0, 5))
-        ttk.Button(ev_btns, text="Добавить в Информацию", command=self._use_event_as_note).pack(side=tk.LEFT)
+        self.btn_add_ev = ttk.Button(ev_btns, text="+ Добавить тег", command=self._add_new_event)
+        self.btn_add_ev.pack(side=tk.LEFT, padx=(0, 5))
+        self.btn_del_ev = ttk.Button(ev_btns, text="Удалить тег", command=self._delete_selected_event)
+        self.btn_del_ev.pack(side=tk.LEFT, padx=(0, 12))
+        self.btn_ev_title = ttk.Button(ev_btns, text="Взять в Название", command=self._use_event_as_title)
+        self.btn_ev_title.pack(side=tk.LEFT, padx=(0, 5))
+        self.btn_ev_copy = ttk.Button(ev_btns, text="Взять в Копирайт", command=self._use_event_as_copy)
+        self.btn_ev_copy.pack(side=tk.LEFT, padx=(0, 5))
+        self.btn_ev_note = ttk.Button(ev_btns, text="В Информацию", command=self._use_event_as_note)
+        self.btn_ev_note.pack(side=tk.LEFT)
 
+        # --- Вкладка 2: Текст песни / Караоке ---
+        kar_tab = ttk.Frame(notebook, padding=8)
+        notebook.add(kar_tab, text="Текст песни / Караоке")
+
+        kar_box = ttk.Frame(kar_tab)
+        kar_box.pack(fill=tk.BOTH, expand=True)
+        self.kar_text = tk.Text(kar_box, wrap=tk.WORD, font=("Segoe UI", 10))
+        kar_scroll = ttk.Scrollbar(kar_box, orient=tk.VERTICAL, command=self.kar_text.yview)
+        self.kar_text.configure(yscrollcommand=kar_scroll.set)
+        self.kar_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        kar_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.kar_text.insert("1.0", meta.get("karaoke", "") or "[В этом файле нет текста караоке / слогов]")
+        bind_standard_edit_menu(self.kar_text)
+        self.kar_text.bind("<<Modified>>", self._on_kar_modified)
+
+        kar_btns = ttk.Frame(kar_tab)
+        kar_btns.pack(fill=tk.X, pady=(6, 0))
+        self.btn_clear_kar = ttk.Button(kar_btns, text="Очистить текст песни", command=self._clear_karaoke)
+        self.btn_clear_kar.pack(side=tk.LEFT)
+
+
+        # --- Вкладка 3: Дорожки (SMF) ---
         tr_tab = ttk.Frame(notebook, padding=8)
         notebook.add(tr_tab, text="Дорожки (SMF)")
 
@@ -749,7 +788,7 @@ class FullMetaEditorDialog(tk.Toplevel):
         self.tracks_tree.heading("idx", text="№ дорожки")
         self.tracks_tree.heading("tname", text="Название дорожки (track_name)")
         self.tracks_tree.column("idx", width=100, stretch=False)
-        self.tracks_tree.column("tname", width=680, stretch=True)
+        self.tracks_tree.column("tname", width=700, stretch=True)
 
         t_scroll = ttk.Scrollbar(tree_box, orient=tk.VERTICAL, command=self.tracks_tree.yview)
         self.tracks_tree.configure(yscrollcommand=t_scroll.set)
@@ -767,6 +806,49 @@ class FullMetaEditorDialog(tk.Toplevel):
         self.track_edit_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
         bind_standard_edit_menu(self.track_edit_entry)
 
+        # --- Вкладка 4: MIDI-каналы и инструменты (только для справки и просмотра) ---
+        ch_tab = ttk.Frame(notebook, padding=8)
+        notebook.add(ch_tab, text="MIDI-каналы (просмотр)")
+
+        ch_tree_box = ttk.Frame(ch_tab)
+        ch_tree_box.pack(fill=tk.BOTH, expand=True)
+
+        self.ch_tree = ttk.Treeview(
+            ch_tree_box,
+            columns=("ch", "notes", "range", "inst", "vol_pan"),
+            show="headings",
+            height=7,
+            selectmode="browse"
+        )
+        self.ch_tree.heading("ch", text="Канал")
+        self.ch_tree.heading("notes", text="Нот")
+        self.ch_tree.heading("range", text="Диапазон")
+        self.ch_tree.heading("inst", text="Инструмент (только просмотр)")
+        self.ch_tree.heading("vol_pan", text="Vol / Pan")
+
+        self.ch_tree.column("ch", width=125, stretch=False)
+        self.ch_tree.column("notes", width=65, stretch=False)
+        self.ch_tree.column("range", width=105, stretch=False)
+        self.ch_tree.column("inst", width=390, stretch=True)
+        self.ch_tree.column("vol_pan", width=110, stretch=False)
+
+        ch_scroll = ttk.Scrollbar(ch_tree_box, orient=tk.VERTICAL, command=self.ch_tree.yview)
+        self.ch_tree.configure(yscrollcommand=ch_scroll.set)
+        self.ch_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        ch_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        for c in meta.get("channels", []):
+            ch = c["channel"]
+            port = c.get("port", ch // 16)
+            raw_ch = c.get("raw_ch", ch % 16)
+            port_prefix = f"P{port + 1}:" if port > 0 else ""
+            ch_label = f"{port_prefix}Ch {ch + 1} (Ударные)" if raw_ch == 9 else f"{port_prefix}Ch {ch + 1}"
+            rng = f"{midi_note_to_name(c['min_note'])} - {midi_note_to_name(c['max_note'])}" if c["notes"] > 0 else "-"
+            inst_str = self._format_program(ch, c["program"])
+            vp_str = f"{c['volume'] if c['volume'] is not None else '-'} / {c['pan'] if c['pan'] is not None else '-'}"
+            self.ch_tree.insert("", tk.END, iid=str(ch), values=(ch_label, c["notes"], rng, inst_str, vp_str))
+
+        # === БЛОК: Заполнение списков дорожек, тегов и нижние кнопки окна ===
         self.track_list = [dict(t) for t in meta.get("tracks", [])]
         if not self.track_list:
             self.track_list = [{"index": 0, "name": self.title_var.get()}]
@@ -776,9 +858,12 @@ class FullMetaEditorDialog(tk.Toplevel):
         for t in self.track_list:
             self.tracks_tree.insert("", tk.END, iid=str(t["index"]), values=(f"Track {t['index']}", t["name"]))
 
-        self._populate_all_events(meta.get("all_events", []))
+        self.events_list = [dict(ev) for ev in meta.get("all_events", [])]
+        self._populate_all_events(self.events_list)
 
         self._updating_entry = False
+        self.ev_tree.bind("<<TreeviewSelect>>", self._on_event_select)
+        self.ev_edit_var.trace_add("write", self._on_event_entry_changed)
         self.tracks_tree.bind("<<TreeviewSelect>>", self._on_track_select)
         self.track_edit_var.trace_add("write", self._on_track_entry_changed)
         self.title_var.trace_add("write", self._sync_track0_from_title)
@@ -786,29 +871,173 @@ class FullMetaEditorDialog(tk.Toplevel):
         bottom = ttk.Frame(self, padding=10)
         bottom.pack(fill=tk.X)
 
-        self.gm_reset_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(
+        self.lock_hint_lbl = ttk.Label(
             bottom,
-            text="Добавить GM System On (если в файле нет SysEx сброса)",
-            variable=self.gm_reset_var
-        ).pack(side=tk.LEFT)
+            text="Режим просмотра: нажмите «Редактировать» сверху, чтобы изменить или удалить теги.",
+            foreground="#555555"
+        )
+        self.lock_hint_lbl.pack(side=tk.LEFT)
 
-        ttk.Button(bottom, text="Отмена", command=self.destroy).pack(side=tk.RIGHT, padx=5)
-        ttk.Button(bottom, text="Применить к файлу", command=self._apply).pack(side=tk.RIGHT)
+        ttk.Button(bottom, text="Закрыть", command=self.destroy).pack(side=tk.RIGHT, padx=5)
+        self.btn_apply = ttk.Button(bottom, text="Применить к файлу", command=self._apply)
+        self.btn_apply.pack(side=tk.RIGHT)
 
+        self._apply_edit_lock_state()
         self.transient(parent)
         self.grab_set()
-        title_entry.focus_set()
         parent.wait_window(self)
 
+
+    # === БЛОК: Переключение режима «Редактировать» / «Только просмотр» ===
+    def _toggle_edit_mode(self):
+        self.is_editing = not self.is_editing
+        self._apply_edit_lock_state()
+
+    def _apply_edit_lock_state(self):
+        entry_state = "normal" if self.is_editing else "readonly"
+        text_state = "normal" if self.is_editing else "disabled"
+        btn_state = "normal" if self.is_editing else "disabled"
+
+        self.title_entry.config(state=entry_state)
+        self.copy_entry.config(state=entry_state)
+        self.ev_edit_entry.config(state=entry_state)
+        self.track_edit_entry.config(state=entry_state)
+
+        self.text_widget.config(state=text_state)
+        self.kar_text.config(state=text_state)
+
+        for b in (
+            self.btn_from_fn, self.btn_clean_t,
+            self.btn_add_ev, self.btn_del_ev,
+            self.btn_ev_title, self.btn_ev_copy, self.btn_ev_note,
+            self.btn_clear_kar, self.btn_apply
+        ):
+            b.config(state=btn_state)
+
+        if self.is_editing:
+            self.edit_toggle_btn.config(text="Заблокировать")
+            self.lock_hint_lbl.config(text="Режим редактирования активен: правки затронут только текстовые теги.", foreground="#006600")
+        else:
+            self.edit_toggle_btn.config(text="Редактировать")
+            self.lock_hint_lbl.config(text="Режим просмотра: нажмите «Редактировать» сверху, чтобы изменить или удалить теги.", foreground="#555555")
+
+    # === БЛОК: Управление списком всех текстовых тегов (правка, добавление, удаление) ===
     def _populate_all_events(self, events: list[dict]):
         self.ev_tree.delete(*self.ev_tree.get_children())
         for i, ev in enumerate(events):
+            if ev.get("deleted"):
+                continue
             self.ev_tree.insert(
                 "", tk.END, iid=str(i),
                 values=(f"Track {ev['track']}", ev["bar"], ev["type"], ev["text"].replace("\n", " "))
             )
 
+    def _on_event_select(self, _):
+        sel = self.ev_tree.selection()
+        self._updating_entry = True
+        if sel:
+            idx = int(sel[0])
+            self.ev_edit_var.set(self.events_list[idx]["text"])
+        else:
+            self.ev_edit_var.set("")
+        self._updating_entry = False
+
+    def _on_event_entry_changed(self, *_):
+        if self._updating_entry or not self.is_editing:
+            return
+        sel = self.ev_tree.selection()
+        if not sel:
+            return
+        idx = int(sel[0])
+        new_val = self.ev_edit_var.get()
+        self.events_list[idx]["text"] = new_val
+        vals = list(self.ev_tree.item(str(idx), "values"))
+        vals[3] = new_val.replace("\n", " ")
+        self.ev_tree.item(str(idx), values=vals)
+
+    def _delete_selected_event(self):
+        if not self.is_editing:
+            return
+        sel = self.ev_tree.selection()
+        if not sel:
+            return
+        idx = int(sel[0])
+        self.events_list[idx]["deleted"] = True
+        self.ev_tree.delete(str(idx))
+        self._updating_entry = True
+        self.ev_edit_var.set("")
+        self._updating_entry = False
+
+    def _add_new_event(self):
+        if not self.is_editing:
+            return
+        dlg = tk.Toplevel(self)
+        dlg.title("Добавить новый текстовый тег")
+        dlg.geometry("420x210")
+        dlg.resizable(False, False)
+        dlg.transient(self)
+        dlg.grab_set()
+
+        frm = ttk.Frame(dlg, padding=12)
+        frm.pack(fill=tk.BOTH, expand=True)
+
+        row1 = ttk.Frame(frm)
+        row1.pack(fill=tk.X, pady=(0, 8))
+        ttk.Label(row1, text="Дорожка (Track):").pack(side=tk.LEFT)
+        max_trk = max(0, len(self.track_list) - 1)
+        trk_var = tk.IntVar(value=0)
+        ttk.Spinbox(row1, from_=0, to=max_trk, textvariable=trk_var, width=6).pack(side=tk.LEFT, padx=(6, 16))
+
+        ttk.Label(row1, text="Тип тега:").pack(side=tk.LEFT)
+        type_var = tk.StringVar(value="text")
+        ttk.Combobox(
+            row1, textvariable=type_var,
+            values=["text", "copyright", "marker", "cue_point", "lyrics", "track_name"],
+            state="readonly", width=14
+        ).pack(side=tk.LEFT, padx=(6, 0))
+
+        ttk.Label(frm, text="Текст тега:").pack(anchor="w")
+        txt_var = tk.StringVar()
+        ent = ttk.Entry(frm, textvariable=txt_var, font=("Segoe UI", 10))
+        ent.pack(fill=tk.X, pady=(4, 12))
+        bind_standard_edit_menu(ent)
+        ent.focus_set()
+
+        def ok_add():
+            val = txt_var.get().strip()
+            if not val:
+                dlg.destroy()
+                return
+            new_ev = {
+                "track": trk_var.get(),
+                "msg_idx": -1,
+                "bar": 1,
+                "tick": 0,
+                "type": type_var.get(),
+                "raw": b"",
+                "text": val,
+                "orig_text": "",
+                "deleted": False,
+                "is_new": True
+            }
+            new_idx = len(self.events_list)
+            self.events_list.append(new_ev)
+            self.ev_tree.insert(
+                "", tk.END, iid=str(new_idx),
+                values=(f"Track {new_ev['track']}", 1, new_ev["type"], val)
+            )
+            self.ev_tree.selection_set(str(new_idx))
+            dlg.destroy()
+
+        btns = ttk.Frame(frm)
+        btns.pack(fill=tk.X)
+        ttk.Button(btns, text="Отмена", command=dlg.destroy).pack(side=tk.RIGHT, padx=(5, 0))
+        ttk.Button(btns, text="Добавить", command=ok_add).pack(side=tk.RIGHT)
+        self.wait_window(dlg)
+
+
+
+    # === БЛОК: Смена кодировки чтения, работа с караоке и синхронизация дорожек ===
     def _on_read_encoding_changed(self, _):
         label = self.read_enc_var.get()
         mode = next((m[1] for m in self.ENC_MODES if m[0] == label), "auto")
@@ -818,39 +1047,63 @@ class FullMetaEditorDialog(tk.Toplevel):
         if not re_meta["ok"]:
             return
 
+        prev_state = self.is_editing
+        self.is_editing = True
+        self._apply_edit_lock_state()
+
         self.title_var.set(re_meta["title"])
         self.copy_var.set(re_meta["copyright"])
         self.text_widget.delete("1.0", "end")
         self.text_widget.insert("1.0", re_meta["text"])
 
-        self.kar_text.config(state="normal")
         self.kar_text.delete("1.0", "end")
         self.kar_text.insert("1.0", re_meta["karaoke"] or "[В этом файле нет текста караоке / слогов]")
-        self.kar_text.config(state="disabled")
+        self.kar_text.edit_modified(False)
+        self.karaoke_modified = False
 
         self.track_list = [dict(t) for t in re_meta["tracks"]]
         for t in self.track_list:
             if self.tracks_tree.exists(str(t["index"])):
                 self.tracks_tree.item(str(t["index"]), values=(f"Track {t['index']}", t["name"]))
 
-        self._populate_all_events(re_meta["all_events"])
+        self.events_list = [dict(ev) for ev in re_meta["all_events"]]
+        self._populate_all_events(self.events_list)
+
+        self.is_editing = prev_state
+        self._apply_edit_lock_state()
+
+    def _on_kar_modified(self, _):
+        if self.kar_text.edit_modified():
+            if self.is_editing:
+                self.karaoke_modified = True
+            self.kar_text.edit_modified(False)
+
+    def _clear_karaoke(self):
+        if not self.is_editing:
+            return
+        self.kar_text.delete("1.0", "end")
+        self.karaoke_modified = True
 
     def _use_event_as_title(self):
+        if not self.is_editing:
+            return
         sel = self.ev_tree.selection()
         if sel:
-            val = self.ev_tree.item(sel[0], "values")[3]
-            self.title_var.set(val)
+            self.title_var.set(self.events_list[int(sel[0])]["text"])
 
     def _use_event_as_copy(self):
+        if not self.is_editing:
+            return
         sel = self.ev_tree.selection()
         if sel:
-            val = self.ev_tree.item(sel[0], "values")[3]
-            self.copy_var.set(val)
+            self.copy_var.set(self.events_list[int(sel[0])]["text"])
 
     def _use_event_as_note(self):
+        if not self.is_editing:
+            return
         sel = self.ev_tree.selection()
         if sel:
-            val = self.ev_tree.item(sel[0], "values")[3]
+            val = self.events_list[int(sel[0])]["text"]
             cur = self.text_widget.get("1.0", "end-1c").strip()
             self.text_widget.delete("1.0", "end")
             self.text_widget.insert("1.0", f"{cur}\n{val}".strip() if cur else val)
@@ -858,55 +1111,10 @@ class FullMetaEditorDialog(tk.Toplevel):
     @staticmethod
     def _format_program(ch: int, prog: int | None) -> str:
         if prog is None:
-            return "[Не задан — играет Piano (0)]"
+            return "[Не задан]"
         if (ch % 16) == 9:
             return DRUM_KITS.get(prog, f"{prog}: Drum Kit")
         return GM_INSTRUMENTS[prog] if 0 <= prog < 128 else str(prog)
-
-    def _on_ch_select(self, _):
-        sel = self.ch_tree.selection()
-        if not sel:
-            return
-        ch = int(sel[0])
-        self.sel_ch_lbl.config(text=f"Канал {ch + 1}:")
-        c_item = next((c for c in self.channels_data if c["channel"] == ch), None)
-        if c_item:
-            if (ch % 16) == 9:
-                self.inst_combo.config(values=["[Не задан — Standard Kit 0]"] + list(DRUM_KITS.values()))
-            else:
-                self.inst_combo.config(values=["[Не задан — пианино по умолчанию]"] + GM_INSTRUMENTS)
-            if c_item["program"] is None:
-                self.inst_combo.current(0)
-            else:
-                self.inst_combo_var.set(self._format_program(ch, c_item["program"]))
-
-    def _on_inst_selected(self, _):
-        sel = self.ch_tree.selection()
-        if not sel:
-            return
-        ch = int(sel[0])
-        val = self.inst_combo_var.get()
-        c_item = next((c for c in self.channels_data if c["channel"] == ch), None)
-        if not c_item:
-            return
-        if val.startswith("[Не задан"):
-            c_item["program"] = None
-        else:
-            prog_num = int(val.split(":")[0])
-            c_item["program"] = prog_num
-        vals = list(self.ch_tree.item(str(ch), "values"))
-        vals[3] = self._format_program(ch, c_item["program"])
-        self.ch_tree.item(str(ch), values=vals)
-
-    def _fill_missing_programs(self):
-        for c in self.channels_data:
-            if c["program"] is None:
-                c["program"] = 0
-                ch = c["channel"]
-                vals = list(self.ch_tree.item(str(ch), "values"))
-                vals[3] = self._format_program(ch, 0)
-                self.ch_tree.item(str(ch), values=vals)
-        self._on_ch_select(None)
 
     def _on_track_select(self, _):
         sel = self.tracks_tree.selection()
@@ -921,7 +1129,7 @@ class FullMetaEditorDialog(tk.Toplevel):
         self._updating_entry = False
 
     def _on_track_entry_changed(self, *_):
-        if self._updating_entry:
+        if self._updating_entry or not self.is_editing:
             return
         sel = self.tracks_tree.selection()
         if not sel:
@@ -946,25 +1154,33 @@ class FullMetaEditorDialog(tk.Toplevel):
                 self._updating_entry = False
 
     def _fill_from_filename(self):
-        self.title_var.set(clean_filename_text(self.filename))
+        if self.is_editing:
+            self.title_var.set(clean_filename_text(self.filename))
 
     def _clean_title(self):
-        self.title_var.set(clean_title_string(self.title_var.get()))
+        if self.is_editing:
+            self.title_var.set(clean_title_string(self.title_var.get()))
 
     def _apply(self):
-        ch_patches = {c["channel"]: c["program"] for c in self.channels_data if c["program"] is not None}
+        changed_events = [
+            ev for ev in self.events_list
+            if ev.get("deleted") or ev.get("is_new") or ev.get("text") != ev.get("orig_text")
+        ]
         self.result = {
             "title": self.title_var.get(),
             "copyright": self.copy_var.get(),
             "text": self.text_widget.get("1.0", "end-1c"),
             "tracks": [t["name"] for t in self.track_list],
-            "channels": self.channels_data,
-            "channel_patches": ch_patches,
-            "add_gm_reset": self.gm_reset_var.get(),
+            "edited_events": changed_events if changed_events else None,
+            "karaoke_edited": self.karaoke_modified,
+            "new_karaoke_text": self.kar_text.get("1.0", "end-1c"),
             "reencode_karaoke_from": self.selected_reencode_mode
         }
         self.destroy()
 
+
+
+# === РАЗДЕЛ: Главное окно программы MidiMetaEditorApp ===
 class MidiMetaEditorApp:
     MAX_WARN_FILES = 1000
 
@@ -986,6 +1202,7 @@ class MidiMetaEditorApp:
     def _display_text(text: str) -> str:
         return text.replace("\r\n", " / ").replace("\n", " / ").replace("\r", " / ")
 
+    # === БЛОК: Построение элементов главного окна ===
     def _build_ui(self):
         top_frame = ttk.Frame(self.root, padding=10)
         top_frame.pack(fill=tk.X)
@@ -1008,7 +1225,7 @@ class MidiMetaEditorApp:
 
         actions_frame = ttk.LabelFrame(
             self.root,
-            text="Пакетные действия (двойной клик по строке — открыть инспектор каналов, караоке и всех тегов)",
+            text="Пакетные действия (двойной клик по строке — открыть инспектор тегов и текста песни)",
             padding=10
         )
         actions_frame.pack(fill=tk.X, padx=10, pady=5)
@@ -1030,7 +1247,7 @@ class MidiMetaEditorApp:
         self.tree.heading("format", text="Формат")
         self.tree.heading("current_title", text="Название в MIDI (Track 0)")
         self.tree.heading("new_title", text="Новое название")
-        self.tree.heading("status", text="Статус / Каналы / Текст")
+        self.tree.heading("status", text="Статус / Теги / Текст")
 
         self.tree.column("filename", width=210, minwidth=120, stretch=False)
         self.tree.column("format", width=115, minwidth=95, stretch=False)
@@ -1063,6 +1280,8 @@ class MidiMetaEditorApp:
         ttk.Button(bottom_frame, text="Сохранить изменения в MIDI", command=self.save_all).pack(side=tk.RIGHT, padx=5)
 
 
+
+    # === БЛОК: Загрузка файлов, папок и Drag-and-Drop ===
     def _setup_drag_and_drop(self):
         if not HAS_DND:
             return
@@ -1118,7 +1337,6 @@ class MidiMetaEditorApp:
 
     def process_paths(self, paths, clear_before: bool = False):
         candidate_files = []
-
         for p in paths:
             clean_p = p.strip("{}")
             if os.path.isfile(clean_p):
@@ -1151,7 +1369,6 @@ class MidiMetaEditorApp:
 
         added = 0
         total = len(candidate_files)
-
         for i, full_path in enumerate(candidate_files, start=1):
             norm_path = os.path.normcase(os.path.abspath(full_path))
             if norm_path in self.loaded_paths:
@@ -1162,19 +1379,14 @@ class MidiMetaEditorApp:
             disp = self._display_text(cur_title)
             filename = os.path.basename(full_path)
 
-            info_parts = [f"кан: {len(meta['channels'])}"]
-            if meta["missing_pc"] > 0:
-                info_parts.append(f"без патча: {meta['missing_pc']}")
+            info_parts = [f"кан: {len(meta['channels'])}", f"тегов: {len(meta['all_events'])}"]
             if meta["karaoke"]:
                 info_parts.append("караоке")
             if meta["copyright"]:
                 info_parts.append("(c)")
             status = ", ".join(info_parts)
 
-            item_id = self.tree.insert(
-                "", tk.END,
-                values=(filename, meta["format"], disp, disp, status)
-            )
+            item_id = self.tree.insert("", tk.END, values=(filename, meta["format"], disp, disp, status))
             self.files_data[item_id] = full_path
             self.loaded_paths.add(norm_path)
             self.meta_store[item_id] = {
@@ -1182,7 +1394,6 @@ class MidiMetaEditorApp:
                 "new_title": cur_title,
                 "raw_bytes": meta["raw_bytes"],
                 "format": meta["format"],
-                "tempo": meta["tempo"],
                 "copyright": meta["copyright"],
                 "text": meta["text"],
                 "karaoke": meta["karaoke"],
@@ -1199,7 +1410,7 @@ class MidiMetaEditorApp:
 
         self.status_label.config(text=f"Добавлено: {added} | Всего в списке: {len(self.files_data)}")
 
-
+    # === БЛОК: Открытие инспектора и пакетные действия ===
     def on_double_click(self, event):
         item_id = self.tree.identify_row(event.y)
         if not item_id:
@@ -1210,28 +1421,26 @@ class MidiMetaEditorApp:
         current_card_data = {
             "title": st["new_title"],
             "format": st["format"],
-            "tempo": st["tempo"],
             "copyright": st["edited_full"]["copyright"] if st["edited_full"] else st["copyright"],
             "text": st["edited_full"]["text"] if st["edited_full"] else st["text"],
-            "karaoke": st["karaoke"],
+            "karaoke": st["edited_full"]["new_karaoke_text"] if (st["edited_full"] and st["edited_full"].get("karaoke_edited")) else st["karaoke"],
             "all_events": st["all_events"],
             "tracks": (
                 [{"index": i, "name": n} for i, n in enumerate(st["edited_full"]["tracks"])]
                 if st["edited_full"] else st["tracks"]
             ),
-            "channels": st["edited_full"]["channels"] if st["edited_full"] else st["channels"]
+            "channels": st["channels"]
         }
 
         dialog = FullMetaEditorDialog(self.root, self.files_data[item_id], vals[0], current_card_data)
         if dialog.result is not None:
             st["edited_full"] = dialog.result
-            self._update_row_new_title(item_id, dialog.result["title"], "Изменена карточка / каналы")
+            self._update_row_new_title(item_id, dialog.result["title"], "Изменены текстовые теги")
 
     def action_from_filename(self):
         for item_id in self._target_items():
             vals = self.tree.item(item_id, "values")
-            base_name = clean_filename_text(vals[0])
-            self._update_row_new_title(item_id, base_name, "Из имени файла")
+            self._update_row_new_title(item_id, clean_filename_text(vals[0]), "Из имени файла")
 
     def action_clean_titles(self):
         for item_id in self._target_items():
@@ -1247,15 +1456,13 @@ class MidiMetaEditorApp:
             raw_cur = self.meta_store[item_id]["orig_title"]
             clean_current = raw_cur.strip(" \r\n\t-_.*#@!0123456789")
             if not raw_cur.strip() or not clean_current:
-                base_name = clean_filename_text(vals[0])
-                self._update_row_new_title(item_id, base_name, "Заполнено из имени")
+                self._update_row_new_title(item_id, clean_filename_text(vals[0]), "Заполнено из имени")
 
     def action_fix_encoding(self):
         for item_id in self._target_items():
             st = self.meta_store[item_id]
             raw_b = st.get("raw_bytes") or st["orig_title"].encode("cp1251", errors="ignore")
             fixed = decode_bytes_with_mode(raw_b, mode="auto")
-
             if _score_russian_readability(fixed) > _score_russian_readability(st["new_title"]) + 1.0:
                 self._update_row_new_title(item_id, fixed, "Исправлена кодировка")
 
@@ -1270,7 +1477,6 @@ class MidiMetaEditorApp:
         for item_id in self._target_items():
             vals = self.tree.item(item_id, "values")
             st = self.meta_store[item_id]
-
             title = st["new_title"].strip()
             clean_check = title.strip(" \r\n\t-_.*#@!0123456789")
             if not title or not clean_check:
@@ -1278,21 +1484,14 @@ class MidiMetaEditorApp:
             else:
                 title = clean_title_string(title)
 
-            updated_channels = [dict(c) for c in st["channels"]]
-            ch_patches = {}
-            for c in updated_channels:
-                if c["program"] is None:
-                    c["program"] = 0
-                ch_patches[c["channel"]] = c["program"]
-
             st["edited_full"] = {
                 "title": title,
                 "copyright": st["copyright"] if st["copyright"] else "MIDI Archive",
                 "text": st["text"],
                 "tracks": [t["name"] for t in st["tracks"]],
-                "channels": updated_channels,
-                "channel_patches": ch_patches,
-                "add_gm_reset": True,
+                "edited_events": None,
+                "karaoke_edited": False,
+                "new_karaoke_text": None,
                 "reencode_karaoke_from": None
             }
             self._update_row_new_title(item_id, title, "Готов к стандартизации")
@@ -1301,9 +1500,9 @@ class MidiMetaEditorApp:
         for item_id in self._target_items():
             st = self.meta_store[item_id]
             st["edited_full"] = None
-            orig = st["orig_title"]
-            self._update_row_new_title(item_id, orig, "Откат к исходному")
+            self._update_row_new_title(item_id, st["orig_title"], "Откат к исходному")
 
+    # === БЛОК: Сохранение всех текстовых изменений в MIDI-файлы ===
     def save_all(self):
         changed = 0
         errors = 0
@@ -1324,16 +1523,20 @@ class MidiMetaEditorApp:
                             copyright_text=full_edit["copyright"],
                             comment_text=full_edit["text"],
                             track_names=full_edit["tracks"],
-                            channel_patches=full_edit.get("channel_patches"),
-                            add_gm_reset=full_edit.get("add_gm_reset", False),
+                            edited_events=full_edit.get("edited_events"),
+                            karaoke_edited=full_edit.get("karaoke_edited", False),
+                            new_karaoke_text=full_edit.get("new_karaoke_text"),
                             reencode_karaoke_from=full_edit.get("reencode_karaoke_from"),
                             backup=self.backup_var.get(),
                             encoding=enc
                         )
-                        st["copyright"] = full_edit["copyright"]
-                        st["text"] = full_edit["text"]
-                        st["tracks"] = [{"index": i, "name": n} for i, n in enumerate(full_edit["tracks"])]
-                        st["channels"] = full_edit["channels"]
+                        re_meta = read_midi_full_meta(self.files_data[item_id], enc_mode="auto")
+                        if re_meta["ok"]:
+                            st["copyright"] = re_meta["copyright"]
+                            st["text"] = re_meta["text"]
+                            st["karaoke"] = re_meta["karaoke"]
+                            st["all_events"] = re_meta["all_events"]
+                            st["tracks"] = re_meta["tracks"]
                         st["edited_full"] = None
                     else:
                         write_midi_full_meta(
