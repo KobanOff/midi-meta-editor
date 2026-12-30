@@ -574,7 +574,7 @@ class FullMetaEditorDialog(tk.Toplevel):
         info_bar.pack(fill=tk.X)
         ttk.Label(
             info_bar,
-            text=f"Файл: {filename}   |   {meta.get('format', '')}   |   Темп: ~{meta.get('tempo', 120)} BPM",
+            text=f"Файл: {filename}   |   {meta.get('format', '')}",
             font=("Segoe UI", 9, "bold")
         ).pack(side=tk.LEFT)
 
